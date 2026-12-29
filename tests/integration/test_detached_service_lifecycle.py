@@ -8,6 +8,8 @@ import sys
 
 import pytest
 
+REFUSED = 'refused an independent daemon'
+
 
 def test_concurrent_cli_start_reuse_restart_and_drain_keep_one_owner(tmp_path):
     root = tmp_path / 'isolated connector'
@@ -19,7 +21,7 @@ def test_concurrent_cli_start_reuse_restart_and_drain_keep_one_owner(tmp_path):
     def invoke(action, *extra):
         result = subprocess.run([*base, action, '--json', *extra], cwd=tmp_path, env=env,
             capture_output=True, text=True, timeout=70)
-        if os.name == 'nt' and 'refused an independent daemon' in result.stdout:
+        if os.name == 'nt' and REFUSED in result.stdout:
             pytest.skip('The Windows runner prohibits independent Job Object breakaway')
         assert result.returncode == 0, (result.stdout, result.stderr)
         return json.loads(result.stdout)
@@ -38,9 +40,12 @@ def test_concurrent_cli_start_reuse_restart_and_drain_keep_one_owner(tmp_path):
         for _ in range(3):
             launchers.append(subprocess.Popen([*base, 'start', '--json'], cwd=tmp_path, env=env,
                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+        outputs = [launcher.communicate(timeout=60) for launcher in launchers]
+        # One launcher receives the refusal. The others see its failed launch.
+        if os.name == 'nt' and any(REFUSED in out for out, _ in outputs):
+            pytest.skip('The Windows runner prohibits independent Job Object breakaway')
         results = []
-        for launcher in launchers:
-            out, err = launcher.communicate(timeout=60)
+        for launcher, (out, err) in zip(launchers, outputs):
             assert launcher.returncode == 0, (out, err)
             results.append(json.loads(out))
         assert len({value['generation'] for value in results}) == 1
