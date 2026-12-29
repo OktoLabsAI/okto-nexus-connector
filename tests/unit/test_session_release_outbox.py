@@ -15,6 +15,201 @@ def identity(frame):
     return {k: frame[k] for k in ('scope', 'connection_id', 'connection_generation')}
 
 
+def test_private_codex_witness_stays_separate_from_the_release_report(tmp_path):
+    path = tmp_path / 'releases.sqlite3'
+    original = request()
+    outbox = R4SessionReleaseStore(path)
+    assert outbox.prepare(original) == original
+    witness = {'scope': original['scope'], 'rollout': {'sha256': 'a' * 64}}
+    outbox.record_saved_codex_context(witness)
+    rebuilt = R4SessionReleaseStore(path)
+    rebuilt.record_saved_codex_context(witness)
+    with pytest.raises(ConnectorError, match='OPERATION_CONFLICT'):
+        rebuilt.record_saved_codex_context(witness | {'rollout': {'sha256': 'b' * 64}})
+    assert rebuilt.pending(**identity(original)) == original
+    rebuilt.acknowledge(session_release_accepted(original))
+    with sqlite3.connect(path) as conn:
+        assert conn.execute('SELECT COUNT(*) FROM saved_codex_contexts').fetchone() == (1,)
+        assert conn.execute('PRAGMA user_version').fetchone() == (6,)
+
+
+async def test_saved_codex_grant_fences_two_successors_and_stages_only_the_owned_file(tmp_path, monkeypatch):
+    from dataclasses import asdict, replace
+    import json
+    import sys
+    from types import SimpleNamespace
+    from nexus_connector_core import InstallationCandidate, LaunchIntent, PreparedLaunch
+    from nexus_connector_core.native.codex_rollout import observe_rollout, saved_launch_configuration
+    from okto_nexus_connector.services import r4_saved_codex
+
+    home = tmp_path / 'source-profile'
+    path = home / 'sessions' / 'rollout-saved.jsonl'
+    path.parent.mkdir(parents=True)
+    thread = 'bdfe5b81-54cf-43cf-8001-5de670d3dd69'
+    header = dict(type='session_meta', payload=dict(id=thread, cwd=str(tmp_path)))
+    path.write_text(json.dumps(header) + '\n{"type":"response_item"}\n', encoding='utf-8')
+    (home / 'auth.json').write_text('fixture-only', encoding='utf-8')
+    rollout = observe_rollout(str(home), str(path), thread, str(tmp_path))
+    assert rollout is not None
+    original = request()
+    scope = original['scope']
+    candidate = InstallationCandidate('codex_app_server', 'test-bin', 'fingerprint', 'explicit', 'selected',
+                                      version='fixture', architecture='fixture')
+    monkeypatch.setattr(r4_saved_codex, 'CODEX_SAVED_HISTORY_BUILD',
+                        ('fixture', sys.platform, 'fixture', 'fingerprint'))
+    prepared = PreparedLaunch(LaunchIntent(scope['agent_id'], scope['workspace_id'], 'codex_app_server'),
+        candidate, ('test-bin',), str(tmp_path), str(tmp_path), 'workspace', 'old-profile', ('mcp-cap:old',))
+    changed_capability = replace(prepared, profile_fingerprint='new-profile', secret_refs=('mcp-cap:new',))
+    source = dict(close_operation_id='close', resource_release_digest=original['proof_digest'])
+    witness = dict(source, scope=scope, rollout=asdict(rollout), workspace_root=str(tmp_path),
+                   opening_profile=saved_launch_configuration(prepared))
+    store = R4SessionReleaseStore(tmp_path / 'releases.sqlite3')
+    store.record_saved_codex_context(witness)
+
+    def opening(session):
+        frame = dict(scope, session_id=session, operation_id='open-' + session)
+        return r4_saved_codex.SavedCodexOpening(R4SessionReleaseStore(store.path), frame, source, scope,
+                                               require_current=lambda: None)
+
+    left, right = opening('first'), opening('second')
+    context = SimpleNamespace(**scope)
+    outcomes = await asyncio.gather(left.grant(changed_capability, 'first', context),
+        right.grant(changed_capability, 'second', context), return_exceptions=True)
+    winners = [(candidate, grant) for candidate, grant in zip((left, right), outcomes)
+               if not isinstance(grant, BaseException)]
+    assert len(winners) == 1
+    assert [value.code for value in outcomes if isinstance(value, CoreError)] == ['OPERATION_CONFLICT']
+    winner, grant = winners[0]
+    restored = opening(grant.session_id)
+    assert await restored.grant(changed_capability, grant.session_id, context) == grant
+
+    target = tmp_path / 'owned-successor'
+    target.mkdir()
+    owned = SimpleNamespace(home=target, require_current=lambda: None)
+
+    async def environment(_):
+        return {'CODEX_HOME': str(target)}
+
+    with pytest.raises(CoreError, match='PROFILE_DRIFT'):
+        await winner.environment(environment, changed_capability, None)
+    await winner.environment(environment, changed_capability, owned)
+    assert (target / 'sessions' / path.name).read_bytes() == path.read_bytes()
+    assert not (target / 'auth.json').exists()
+    with path.open('ab') as changed:
+        changed.write(b'{"type":"file_changed"}\n')
+    with pytest.raises(CoreError, match='PROFILE_DRIFT'):
+        await restored.grant(changed_capability, grant.session_id, context)
+
+
+async def test_saved_claude_grant_rechecks_private_proof_and_fences_one_successor(tmp_path, monkeypatch):
+    from dataclasses import asdict, replace
+    from types import SimpleNamespace
+    from nexus_connector_core import InstallationCandidate, LaunchIntent, PreparedLaunch
+    from nexus_connector_core.native.claude_saved_history import ClaudeSavedHistory
+    from nexus_connector_core.native.codex_rollout import saved_launch_configuration
+    from nexus_connector_core.saved_context_link import saved_native_session_digest
+    from okto_nexus_connector.services import r4_saved_claude
+
+    original = request()
+    scope = original['scope']
+    native_uuid = '51131bb3-7843-4c0e-a09b-83ec580e7c75'
+    history = ClaudeSavedHistory(native_uuid, str(tmp_path/'profile'), str(tmp_path),
+                                (1, 1), (1, 2), (1, 3), 100, 'a' * 64)
+    profile = {'state_home': history.state_home, 'settings_sha256': 'a' * 64}
+    monkeypatch.setattr(r4_saved_claude, 'observe_claude_resume_profile', lambda *_: profile)
+    monkeypatch.setattr(r4_saved_claude, 'observe_claude_saved_history', lambda *_: history)
+    monkeypatch.setattr(r4_saved_claude, 'reviewed_claude_terminal_candidate', lambda candidate: True)
+    candidate = InstallationCandidate('claude_stream', 'test-bin', 'fingerprint', 'explicit', 'selected',
+                                      version='fixture', architecture='fixture')
+    prepared = PreparedLaunch(LaunchIntent(scope['agent_id'], scope['workspace_id'], 'claude_stream'),
+        candidate, ('test-bin',), str(tmp_path), str(tmp_path), 'workspace', 'old-profile', ('mcp-cap:old',))
+    opening_profile = dict(saved_launch_configuration(prepared), claude_resume_profile=profile)
+    source = dict(close_operation_id='close', resource_release_digest=original['proof_digest'])
+    store = R4SessionReleaseStore(tmp_path / 'releases.sqlite3')
+    store.record_saved_context('claude_stream', dict(source, scope=scope, history=asdict(history),
+                                                    opening_profile=opening_profile))
+    source['native_session_digest'] = saved_native_session_digest(native_uuid)
+    assert r4_saved_claude.probe_saved_claude(store, dict(scope=scope, source=source))
+    assert not r4_saved_claude.probe_saved_claude(store,
+        dict(scope=scope, source=source | {'native_session_digest': 'sha256:' + 'b' * 64}))
+    assert store.saved_codex_context(scope, source) is None
+
+    frames = [dict(scope, session_id=session, operation_id='open-' + session) for session in ('a', 'b')]
+    def require_current():
+        pass
+
+    async def grant(frame, approved=profile):
+        opening = r4_saved_claude.SavedClaudeOpening(R4SessionReleaseStore(store.path), frame, source, scope,
+                                                   require_current=require_current)
+        target = replace(prepared, profile_fingerprint='new-profile', secret_refs=('mcp-cap:new',))
+        return await opening.grant(target, frame['session_id'], SimpleNamespace(**scope),
+                                   profile=approved, require_profile_current=require_current)
+
+    with pytest.raises(CoreError, match='PROFILE_DRIFT'):
+        await grant(frames[0], profile | {'settings_sha256': 'd' * 64})
+    outcomes = await asyncio.gather(*(grant(frame) for frame in frames), return_exceptions=True)
+    winners = [value for value in outcomes if not isinstance(value, BaseException)]
+    assert len(winners) == 1 and winners[0].history == history
+    assert [value.code for value in outcomes if isinstance(value, CoreError)] == ['OPERATION_CONFLICT']
+    winner = next(frame for frame in frames if frame['session_id'] == winners[0].session_id)
+    assert await grant(winner) == winners[0]
+
+    monkeypatch.setattr(r4_saved_claude, 'observe_claude_saved_history', lambda *_: replace(history, byte_size=200))
+    assert not r4_saved_claude.probe_saved_claude(store, dict(scope=scope, source=source))
+    with pytest.raises(CoreError, match='PROFILE_DRIFT'):
+        await grant(winner)
+
+
+async def test_saved_pi_claim_checks_original_binding_home_and_exclusive_successor(tmp_path, monkeypatch):
+    from dataclasses import asdict, replace
+    from types import SimpleNamespace
+    from nexus_connector_core import InstallationCandidate, LaunchIntent, PreparedLaunch
+    from nexus_connector_core.native.codex_rollout import saved_launch_configuration
+    from nexus_connector_core.native.pi_saved_history import PiSavedHistory
+    from nexus_connector_core.saved_context_link import saved_native_session_digest
+    from okto_nexus_connector.services import r4_saved_pi
+
+    scope = request()['scope']
+    session_id = 'hsess_' + 'a' * 32
+    home, cwd = str(tmp_path/'approved'), str(tmp_path/'workspace')
+    history = PiSavedHistory(session_id, home, cwd, str(tmp_path/'session.jsonl'), 'a'*8,
+                             2, (1, 1), (1, 2), (1, 3), 100, 'a'*64)
+    witness = dict(scope=scope, close_operation_id='close', history=asdict(history))
+    candidate = InstallationCandidate('pi_rpc', 'test-node', 'fingerprint', 'explicit', 'selected',
+                                      version='fixture', architecture='fixture')
+    prepared = PreparedLaunch(LaunchIntent(scope['agent_id'], scope['workspace_id'], 'pi_rpc'),
+        candidate, ('test-node',), cwd, cwd, 'root', 'old-profile', ('native-cap:old',))
+    witness['opening_profile'] = saved_launch_configuration(prepared)
+    store = R4SessionReleaseStore(tmp_path/'release.sqlite3')
+    store.record_saved_context('pi_rpc', witness)
+    monkeypatch.setattr(r4_saved_pi, 'pi_saved_history_current', lambda proof: proof == history)
+    source = {'close_operation_id':'close', 'native_session_digest':saved_native_session_digest(session_id)}
+    assert r4_saved_pi.probe_saved_pi(store, dict(scope=scope, source=source))
+    assert not r4_saved_pi.probe_saved_pi(store,
+        dict(scope=scope, source=source | {'native_session_digest':'sha256:'+'b'*64}))
+
+    def current():
+        pass
+
+    async def claim(successor, profile=home, context=scope):
+        frame = dict(scope, session_id=successor, operation_id='open-'+successor)
+        opening = r4_saved_pi.SavedPiOpening(store, frame, source, scope, require_current=current)
+        next_launch = replace(prepared, profile_fingerprint='new-profile', secret_refs=('native-cap:new',))
+        return await opening.grant(next_launch, successor, SimpleNamespace(**context),
+            {'PI_CODING_AGENT_DIR':profile}, require_profile_current=current)
+
+    with pytest.raises(CoreError, match='PROFILE_DRIFT'):
+        await claim('first', str(tmp_path/'foreign'))
+    with pytest.raises(CoreError, match='STALE_GENERATION'):
+        await claim('first', context=scope | {'configuration_revision': scope['configuration_revision'] + 1})
+    outcomes = await asyncio.gather(claim('first'), claim('second'), return_exceptions=True)
+    winner, = [item for item in outcomes if not isinstance(item, BaseException)]
+    assert winner.history == history
+    assert [item.code for item in outcomes if isinstance(item, CoreError)] == ['OPERATION_CONFLICT']
+    repeated = await claim(winner.session_id)
+    assert (repeated.session_id, repeated.history) == (winner.session_id, history)
+
+
 def test_reconstruction_preserves_unknown_attempt_until_correlated_deferral(tmp_path):
     path = tmp_path / 'releases.sqlite3'
     original = request()

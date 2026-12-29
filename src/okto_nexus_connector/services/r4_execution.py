@@ -13,7 +13,7 @@ import secrets
 import time
 
 from nexus_connector_core import (
-    CoreError, LaunchIntent, OpenOperation, TurnOperation, ControlOperation, validate_harness_settings,
+    CoreError, LaunchIntent, OpenOperation, ControlOperation, validate_harness_settings,
     project_r4_open_receipt, project_r4_turn_receipt, project_r4_steer_receipt,
     project_r4_interrupt_receipt, project_r4_close_receipt,
     project_r4_decision_receipt, r4_close_operation, r4_native_decision_operation,
@@ -25,12 +25,18 @@ from nexus_connector_core import (
     prepare_r4_startup_refusal, persist_r4_startup_refusal,
 )
 from nexus_connector_core.native.adapter_types import NativeAdapterError
+from nexus_connector_core.native.codex_rollout import saved_launch_configuration
+from nexus_connector_core.presentation_link import CLAUDE_PRESENTATION_LINK_REVISION, PRESENTATION_LINK_REVISION
 from nexus_connector_core.startup_refusal_link import STARTUP_REFUSAL_REVISION
+from nexus_connector_core.turn_operation import r4_turn_operation
 
 from ..errors import ConnectorError
 from ..transport.lease_denial import LeaseRequestDenied
 from ..storage.r4_publications import R4PublicationStore
 from .core_host import ExecutionRuntimeKey
+from .r4_saved_claude import SavedClaudeOpening, capture_saved_claude, record_retired_claude
+from .r4_saved_codex import SavedCodexOpening, capture_saved_codex, record_retired_codex
+from .r4_saved_pi import SavedPiOpening, capture_saved_pi, record_retired_pi
 
 
 _SCOPE = ('server_id', 'executor_id', 'binding_id', 'agent_id', 'workspace_id',
@@ -47,6 +53,8 @@ class R4LaunchSetup:
     auth_refs: tuple[str, ...] = ()
     native_action_factory: object | None = None
     opening_selection: object | None = None
+    codex_owned_home: object | None = None
+    claude_resume_profile: dict | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,6 +119,12 @@ class _Session:
     denial: dict | None = None
     local_lease_failure: str | None = None
     opened: bool = False
+    codex_opening_profile: dict | None = None
+    claude_opening_profile: dict | None = None
+    pi_opening_profile: dict | None = None
+    resume_thread_id: str | None = None
+    resume_claude_session_id: str | None = None
+    resume_pi_session_id: str | None = None
 
 
 class R4ExecutionOwner:
@@ -160,6 +174,8 @@ class R4ExecutionOwner:
         self._consumers = []
         self._producers = set()
         self._stopping = False
+        self._draining = False
+        self._receipt_busy = False
         self._receipt_stop = asyncio.Event()
         self._receipt_monitor = None
         self.failure = None
@@ -178,6 +194,32 @@ class R4ExecutionOwner:
     def pending_count(self):
         return len(self._producers)
 
+    def begin_drain(self):
+        self._draining = True
+
+    async def drain_status(self):
+        if self.failure is not None or not self.connection.online:
+            return 'UNKNOWN'
+        pending = getattr(self.connection, 'pending_operations', None)
+        if type(pending) is not int:
+            return 'UNKNOWN'
+        if self.pending_count or pending or self._receipt_busy:
+            return 'BUSY'
+        state = self.connection.state
+        if await asyncio.to_thread(self.publications.pending, state.server_id, state.executor_id):
+            return 'BUSY'
+        for session in tuple(self._sessions.values()):
+            if session.containment_error is not None:
+                return 'UNKNOWN'
+            if session.gate.active or session.gate.renewing:
+                return 'BUSY'
+            if await asyncio.to_thread(self.session_releases.outbox.pending, scope=session.scope,
+                    connection_id=session.connection_id, connection_generation=session.connection_generation):
+                return 'BUSY'
+        if not await self.events.quiescent():
+            return 'BUSY'
+        return 'BUSY' if self.pending_count or self.connection.pending_operations or self._receipt_busy else 'QUIESCENT'
+
     def _record_execution_outcome(self, receipt):
         binding_id = receipt['binding_id']
         if receipt['stage'] == 'FAILED':
@@ -187,7 +229,7 @@ class R4ExecutionOwner:
             logging.getLogger(__name__).warning(
                 'Harness operation failed: binding=%s action=%s code=%s; control connection retained',
                 binding_id, receipt.get('action'), code)
-        elif receipt['stage'] in ('SUBMITTED', 'SUCCEEDED'):
+        elif receipt['stage'] in ('SUBMITTED', 'ACCEPTED', 'SUCCEEDED'):
             self.execution_errors.pop(binding_id, None)
 
     def start(self):
@@ -229,13 +271,17 @@ class R4ExecutionOwner:
             journal = await self.host.ensure_journal()
             while not self._receipt_stop.is_set():
                 state = self.connection.state
-                after, frames = await refresh_receipt_facts(self.publications, journal,
-                    server_id=state.server_id, executor_id=state.executor_id, after=after,
-                    connection=(state.connection_id, state.connection_generation))
-                for frame in frames:
-                    self._record_execution_outcome(frame)
-                    await self.publish_receipt(frame)
-                    await asyncio.to_thread(self.publications.acknowledge, frame)
+                self._receipt_busy = True
+                try:
+                    after, frames = await refresh_receipt_facts(self.publications, journal,
+                        server_id=state.server_id, executor_id=state.executor_id, after=after,
+                        connection=(state.connection_id, state.connection_generation))
+                    for frame in frames:
+                        self._record_execution_outcome(frame)
+                        await self.publish_receipt(frame)
+                        await asyncio.to_thread(self.publications.acknowledge, frame)
+                finally:
+                    self._receipt_busy = False
                 try:
                     await asyncio.wait_for(self._receipt_stop.wait(), .25)
                 except TimeoutError:
@@ -399,7 +445,10 @@ class R4ExecutionOwner:
     async def _execute_with_recorded_outcome(self, item):
         try:
             return await self._execute_with_capacity_wait(item)
-        except Exception:
+        except Exception as error:
+            if (self._draining and getattr(error, 'code', None) == 'RUNTIME_DRAINING'
+                    and not getattr(error, 'possible_effect', False)):
+                return await self._refuse_draining_operation(item)
             # Core may have durably classified a native exception before
             # raising it. Publish that exact uncertain fact instead of taking
             # unrelated bindings offline. No operation is invoked again and
@@ -554,6 +603,26 @@ class R4ExecutionOwner:
         return project_r4_bound_receipt(binding, receipt,
             key=OperationKey(frame['server_id'], frame['executor_id'], frame['operation_id']), receipt_revision=1)
 
+    async def _refuse_draining_operation(self, item):
+        frame = self.connection.require_current(item)
+        operation = OperationKey(frame['server_id'], frame['executor_id'], frame['operation_id'])
+        journal = await self.host.ensure_history_journal()
+        prior = await asyncio.to_thread(self.publications.lookup, frame['server_id'], frame['executor_id'],
+                                       [frame['operation_id']])
+        stored = prior.get(frame['operation_id'], {})
+        fact = await journal.get_receipt(operation)
+        if fact is not None:
+            binding = stored.get('binding')
+            if binding is None:
+                raise CoreError('RECONCILIATION_REQUIRED', 'operator_drain')
+            return project_r4_bound_receipt(binding, fact, key=operation, receipt_revision=1)
+        refusal = prepare_r4_stopped_refusal(frame, scope={k: frame[k] for k in _SCOPE},
+            connection_id=frame['connection_id'], connection_generation=frame['connection_generation'],
+            error_code='RUNTIME_DRAINING')
+        await asyncio.to_thread(self.publications.bind, refusal['binding'], refusal=refusal)
+        receipt = await persist_r4_operation_refusal(journal, refusal)
+        return project_r4_bound_receipt(refusal['binding'], receipt, key=operation, receipt_revision=1)
+
     async def _contain_session(self, session, source, *, publish_release=True):
         """Retain one stop producer, retrying only this session's resources.
 
@@ -650,6 +719,8 @@ class R4ExecutionOwner:
 
     async def _execute(self, item):
         frame = self.connection.require_current(item)
+        if self._draining and frame['action'] in ('runtime.open', 'turn.submit', 'turn.steer'):
+            return await self._refuse_draining_operation(item)
         key = ExecutionRuntimeKey(frame["server_id"], frame["executor_id"], frame["binding_id"], frame["session_id"])
         session = self._sessions.get(key)
         if frame['action'] == 'runtime.open':
@@ -710,6 +781,25 @@ class R4ExecutionOwner:
             if len(self._sessions) >= self.max_sessions:
                 raise ConnectorError('CAPACITY_EXCEEDED', 'r4_execution',
                                      'The execution session capacity is exhausted.')
+            saved_codex = saved_claude = saved_pi = None
+            saved_context = getattr(item, 'saved_context', None)
+            if saved_context is not None:
+                source_scope, source = item.saved_opening_source
+                opening_class = {'codex_app_server': SavedCodexOpening,
+                                 'claude_stream': SavedClaudeOpening,
+                                 'pi_rpc': SavedPiOpening}[saved_context.adapter_id]
+                try:
+                    saved_opening = await asyncio.to_thread(opening_class, self.session_releases.outbox,
+                        frame, source, source_scope, require_current=lambda: self.connection.require_current(item))
+                except (CoreError, ConnectorError):
+                    return await self._refuse_failed_preparation(item, None, prelease=True)
+                if isinstance(saved_opening, SavedClaudeOpening):
+                    saved_claude = saved_opening
+                elif isinstance(saved_opening, SavedPiOpening):
+                    saved_pi = saved_opening
+                else:
+                    saved_codex = saved_opening
+                self.connection.require_current(item)
             try:
                 candidates = tuple(await self.candidate_provider(item.frame))
             except (NativeAdapterError, ConnectorError) as error:
@@ -719,6 +809,8 @@ class R4ExecutionOwner:
                     raise
                 return await self._refuse_failed_preparation(item, None, prelease=True)
             self.connection.require_current(item)
+            claude_options = ({'claude_presentation_enabled': True}
+                              if getattr(self.connection, 'claude_presentation_enabled', False) else {})
             if self.launch_provider is not None:
                 setup = await self.launch_provider(item.frame)
             elif self.native_tools is not None:
@@ -730,9 +822,10 @@ class R4ExecutionOwner:
                 services = self.native_tools
                 setup = await ApprovedNativeLaunchProvider(services.owner, services.http,
                     services.key, self.host, self.store, candidate_provider=selected,
-                    require_current=current)(item.frame)
+                    require_current=current, **claude_options)(item.frame)
             else:
-                setup = await self.host.approved_launch(self.store, frame=item.frame, candidates=candidates)
+                setup = await self.host.approved_launch(self.store, frame=item.frame, candidates=candidates,
+                                                        **claude_options)
             self.connection.require_current(item)
             if (not isinstance(setup, R4LaunchSetup) or not callable(setup.environment) or
                     (setup.native_action_factory is not None and not callable(setup.native_action_factory)) or
@@ -740,13 +833,32 @@ class R4ExecutionOwner:
                     any(type(ref) is not str or not ref for ref in setup.auth_refs)):
                 raise ConnectorError('VALIDATION_ERROR', 'r4_execution',
                                      'The approved launch configuration is invalid.')
+            if saved_claude is not None and (setup.claude_resume_profile != saved_claude.profile
+                    or not claude_options or self.native_factory is not None):
+                return await self._refuse_failed_preparation(item, None, prelease=True)
+            if saved_pi is not None and (not getattr(self.connection, 'pi_presentation_enabled', False)
+                    or self.native_factory is not None):
+                return await self._refuse_failed_preparation(item, None, prelease=True)
             runtime = await self.host.build_r4(self.store, frame=item.frame,
                 candidates=candidates, environment=setup.environment, factory=self.native_factory,
                 native_action_factory=setup.native_action_factory,
-                opening_selection=setup.opening_selection)
+                opening_selection=setup.opening_selection,
+                **({'saved_codex': saved_codex, 'codex_owned_home': setup.codex_owned_home}
+                   if saved_codex is not None else {}),
+                **({'saved_claude': saved_claude, 'claude_resume_profile': setup.claude_resume_profile}
+                   if saved_claude is not None else {}),
+                **({'saved_pi': saved_pi} if saved_pi is not None else {}),
+                **({'pi_presentation_enabled': True} if getattr(self.connection, 'pi_presentation_enabled', False) else {}),
+                **claude_options)
             self.connection.require_current(item)
             session = _Session(runtime, frame['intent_hash'], 'stream_' + secrets.token_hex(16),
                 {k: frame[k] for k in _SCOPE}, frame['connection_id'], frame['connection_generation'])
+            if saved_codex is not None:
+                session.resume_thread_id = saved_codex.thread_id
+            if saved_claude is not None:
+                session.resume_claude_session_id = saved_claude.history.session_uuid
+            if saved_pi is not None:
+                session.resume_pi_session_id = saved_pi.history.session_id
             self._sessions[key] = session
             try:
                 applied = await self.connection.apply_lease(runtime, scope={k: frame[k] for k in _SCOPE},
@@ -782,6 +894,16 @@ class R4ExecutionOwner:
                     harness_settings=validate_harness_settings(payload['adapter_id'], payload.get('harness_settings', {}))), context)
             except NativeAdapterError:
                 return await self._refuse_failed_preparation(item, session)
+            if (PRESENTATION_LINK_REVISION in self.connection.state.control_capabilities
+                    and self.host.saved_codex_workspace(key, runtime) is not None):
+                session.codex_opening_profile = saved_launch_configuration(prepared)
+            if (CLAUDE_PRESENTATION_LINK_REVISION in self.connection.state.control_capabilities
+                    and setup.claude_resume_profile is not None):
+                session.claude_opening_profile = dict(saved_launch_configuration(prepared),
+                    claude_resume_profile=dict(setup.claude_resume_profile))
+            if (prepared.candidate.adapter_id == 'pi_rpc'
+                    and getattr(self.connection, 'pi_presentation_enabled', False)):
+                session.pi_opening_profile = saved_launch_configuration(prepared)
             self._prepared_openings[item.token] = (session, prepared)
         if action == 'runtime.open':
             retained_session, prepared = self._prepared_openings[item.token]
@@ -791,11 +913,18 @@ class R4ExecutionOwner:
             # prepare and environment discovery may yield. The current lane
             # and installed authority are checked again before open.
             context = self._context(item, runtime)
+            resume = {}
+            if session.resume_thread_id is not None:
+                resume['resume_thread_id'] = session.resume_thread_id
+            if session.resume_claude_session_id is not None:
+                resume['resume_claude_session_id'] = session.resume_claude_session_id
+            if session.resume_pi_session_id is not None:
+                resume['resume_pi_session_id'] = session.resume_pi_session_id
             context = await self._bind(item, runtime, context, prepared=prepared,
-                                       stream_epoch=session.stream_epoch)
+                                       stream_epoch=session.stream_epoch, **resume)
             try:
                 receipt = await runtime.open(OpenOperation(frame['operation_id'], frame['session_id'],
-                                                           session.stream_epoch, prepared), context)
+                                                           session.stream_epoch, prepared, **resume), context)
             except OperationCapacityDeferred:
                 raise
             except CoreError:
@@ -808,16 +937,25 @@ class R4ExecutionOwner:
                     raise
             session.opened = receipt.stage in ('SUBMITTED', 'SUCCEEDED')
             return project_r4_open_receipt(frame, receipt, context, prepared,
-                stream_epoch=session.stream_epoch, receipt_revision=1)
+                stream_epoch=session.stream_epoch, receipt_revision=1, **resume)
         if session is None:
             raise CoreError('SESSION_UNKNOWN', 'r4_execution')
         runtime = session.runtime
         context = self._context(item, runtime)
+        if item.target is not None:
+            codec, target = item.target
+            operation = ControlOperation(frame['operation_id'], frame['session_id'], action.split('.')[1],
+                text=payload.get('text'), reason=payload.get('reason'), **{codec.target_field: target})
+            context = await self._bind(item, runtime, context, applied_operation=operation)
+            receipt = await self._command_receipt(lambda: runtime.control(operation, context))
+            operation_key = OperationKey(frame['server_id'], frame['executor_id'], frame['operation_id'])
+            return project_r4_bound_receipt(self._capacity_bindings[item.token], receipt,
+                                          key=operation_key, receipt_revision=1)
         if action not in ('approval.decide', 'input.provide'):
             context = await self._bind(item, runtime, context)
         if action == 'turn.submit':
-            receipt = await self._command_receipt(lambda: runtime.submit(TurnOperation(frame['operation_id'], frame['session_id'],
-                payload['text'], frame.get('expected_turn_id')), context))
+            operation = r4_turn_operation(frame)
+            receipt = await self._command_receipt(lambda: runtime.submit(operation, context))
             project = project_r4_turn_receipt
         elif action in ('turn.steer', 'turn.interrupt'):
             receipt = await self._command_receipt(lambda: runtime.control(ControlOperation(frame['operation_id'], frame['session_id'],
@@ -825,12 +963,41 @@ class R4ExecutionOwner:
                 expected_turn_id=frame.get('expected_turn_id')), context))
             project = project_r4_steer_receipt if action == 'turn.steer' else project_r4_interrupt_receipt
         elif action == 'runtime.close':
+            observation = None
+            saved_scope = {field: frame[field] for field in _SCOPE}
+            budget = session.deadline - self.clock() - 1
+            if session.claude_opening_profile is not None:
+                observation = await capture_saved_claude(self.host, runtime, frame, scope=saved_scope,
+                    epoch=session.stream_epoch, budget=budget)
+                context = self._context(item, runtime)
+            elif session.pi_opening_profile is not None:
+                observation = await capture_saved_pi(self.host, runtime, frame, scope=saved_scope,
+                    epoch=session.stream_epoch, budget=budget)
+                context = self._context(item, runtime)
+            elif PRESENTATION_LINK_REVISION in self.connection.state.control_capabilities:
+                workspace = self.host.saved_codex_workspace(key, runtime)
+                if workspace is not None:
+                    observation = await capture_saved_codex(self.host, runtime, frame, scope=saved_scope,
+                        epoch=session.stream_epoch, budget=budget)
+                    context = self._context(item, runtime)
             await self.host.close_native_actions(key)
             # The daemon owns the operation, not merely an observation window.
             # Core keeps its physical deadline and commits the eventual fact.
             receipt = await runtime.close(r4_close_operation(frame), context,
                                           wait_for_completion=True)
-            project = project_r4_close_receipt
+            projected = project_r4_close_receipt(frame, receipt, context, receipt_revision=1)
+            if receipt.stage == 'SUCCEEDED' and observation is not None:
+                if session.claude_opening_profile is not None:
+                    await record_retired_claude(self.host, self.publications, self.session_releases.outbox,
+                        frame, receipt, observation, scope=saved_scope, opening_profile=session.claude_opening_profile)
+                elif session.pi_opening_profile is not None:
+                    await record_retired_pi(self.host, self.publications, self.session_releases.outbox,
+                        frame, receipt, observation, scope=saved_scope, opening_profile=session.pi_opening_profile)
+                else:
+                    await record_retired_codex(self.host, self.publications, self.session_releases.outbox,
+                        frame, receipt, observation, scope=saved_scope, workspace=workspace,
+                        opening_profile=session.codex_opening_profile)
+            return projected
         elif action in ('approval.decide', 'input.provide'):
             response = None
             if payload.get('response_ref') is not None:

@@ -137,6 +137,53 @@ class R4DaemonControl:
         self._bootstrap_gate = asyncio.Lock()
         self._bootstrap = None
         self._onboarding_tasks = set()
+        self._draining = False
+        self._drain_stop_task = None
+
+    def begin_drain(self):
+        self._draining = True
+        if self.execution is not None:
+            self.execution.begin_drain()
+        elif self.phase != 'CONTROL_READY':
+            self._stop_startup_for_drain()
+
+    def _stop_startup_for_drain(self):
+        if self._drain_stop_task is None:
+            # Fence the in-flight attempt before scheduling its join. In
+            # particular, a blocked bootstrap must not publish or negotiate a
+            # new link when it returns. Do not cancel its owned worker.
+            self._discovery_stopped.set()
+            self._stopped.set()
+            self._drain_stop_task = asyncio.create_task(
+                self.stop(), name='r4-drain-startup-' + self.server_id)
+            self._drain_stop_task.add_done_callback(
+                lambda task: None if task.cancelled() else task.exception())
+
+    async def drain_status(self):
+        if self._draining and self.phase != 'CONTROL_READY' and self._drain_stop_task is None:
+            if self.execution is not None:
+                state = await self.execution.drain_status()
+                if state != 'QUIESCENT':
+                    return state
+            self._stop_startup_for_drain()
+        task = self._drain_stop_task
+        if task is not None:
+            if not task.done():
+                return 'BUSY'
+            if task.cancelled() or task.exception() is not None:
+                return 'UNKNOWN'
+            # Completion is necessary but not sufficient: failed link cleanup
+            # and durable recovery obligations must remain visible.
+            if (self.cleanup_pending or self._recovery_error or self.connection is not None
+                    or self.execution is not None or self.inventory_owner is not None
+                    or self._onboarding_tasks or self._task is not None and not self._task.done()):
+                return 'UNKNOWN'
+            return 'QUIESCENT'
+        if self.cleanup_pending or self._recovery_error:
+            return 'UNKNOWN'
+        if self._onboarding_tasks or self.phase != 'CONTROL_READY' or self.execution is None:
+            return 'BUSY'
+        return await self.execution.drain_status()
 
     def start(self):
         if self._task is not None or self._stopped.is_set():
@@ -149,12 +196,14 @@ class R4DaemonControl:
         self._stopped.set()
         if self.connection is not None:
             await self.connection.close()
+            if getattr(self.connection, 'close_error', None) is None:
+                self.cleanup_pending = False
         if self._task is not None:
             await asyncio.shield(self._task)
         await asyncio.gather(*tuple(self._onboarding_tasks), return_exceptions=True)
 
     async def realize(self, **params):
-        if self._stopped.is_set():
+        if self._stopped.is_set() or self._draining:
             raise ConnectorError("RUNTIME_DRAINING", "executor_onboarding",
                                  "The executor cannot accept another onboarding request.")
         if len(self._onboarding_tasks) >= 16:
@@ -360,6 +409,48 @@ class R4DaemonControl:
             return capacity_denial_frame(frame, 'NOT_AUTHORIZED')
         return await execution.capacity_control(frame)
 
+    async def _presentation_read(self, frame):
+        from nexus_connector_core import CoreError, NativeSessionTarget
+
+        connection, execution = self.connection, self.execution
+        if (connection is None or execution is None or not connection.online
+                or execution.connection is not connection or any(
+                    frame[name] != getattr(connection.state, name) for name in (
+                        'server_id', 'executor_id', 'connection_id', 'connection_generation'))):
+            return None
+        try:
+            metadata = await self.host.read_r4_codex_thread(frame['scope'], NativeSessionTarget(**frame['target']),
+                frame['thread_id'], connection_id=frame['connection_id'],
+                connection_generation=frame['connection_generation'])
+        except CoreError:
+            return None
+        if self.connection is connection and self.execution is execution and connection.online:
+            return metadata.get('viewer_context')
+        return None
+
+    async def _saved_context_probe(self, frame):
+        from nexus_connector_core.saved_context_link import CLAUDE_SAVED_CONTEXT, PI_SAVED_CONTEXT, SAVED_CODEX_OPEN_REVISION
+        from ..services.r4_saved_claude import probe_saved_claude
+        from ..services.r4_saved_codex import probe_saved_codex
+        from ..services.r4_saved_pi import probe_saved_pi
+        from ..storage.r4_session_releases import R4SessionReleaseStore
+
+        connection, execution = self.connection, self.execution
+        if (connection is None or execution is None or not connection.online
+                or execution.connection is not connection or any(
+                    frame[name] != getattr(connection.state, name) for name in (
+                        'server_id', 'executor_id', 'connection_id', 'connection_generation'))):
+            return False
+        releases = R4SessionReleaseStore.for_state(self.store)
+        if frame['type'] == CLAUDE_SAVED_CONTEXT.probe_type:
+            available = await asyncio.to_thread(probe_saved_claude, releases, frame)
+        elif frame['type'] == PI_SAVED_CONTEXT.probe_type:
+            available = await asyncio.to_thread(probe_saved_pi, releases, frame)
+        else:
+            available = await asyncio.to_thread(probe_saved_codex, releases, frame,
+                require_opening_profile=SAVED_CODEX_OPEN_REVISION in connection.state.control_capabilities)
+        return available and self.connection is connection and self.execution is execution and connection.online
+
     async def _attempt(self):
         self._recovery_error = None
         self._reporter = None
@@ -475,6 +566,11 @@ class R4DaemonControl:
                     report_reconciliation=report_reconciliation,
                     reconciliation_accepted=self._reconciliation_accepted,
                     recover_before_report=recover_events,
+                    presentation_handler=self._presentation_read,
+                    saved_codex_handler=self._saved_context_probe,
+                    saved_claude_handler=self._saved_context_probe,
+                    saved_pi_handler=self._saved_context_probe,
+                    pi_presentation_host=self.host,
                     **({'capacity_handler': self._capacity_control} if self.host.capacity_enabled else {})), min(30, remaining))
             finally:
                 recovery_active.clear()
@@ -500,6 +596,8 @@ class R4DaemonControl:
             self.inventory_owner = inventory
             from .r4_execution import R4DaemonExecution
             self.execution = R4DaemonExecution(self, http, recovered_lanes=recovered_lanes)
+            if self._draining:
+                self.execution.begin_drain()
             onboarding_task = None
             try:
                 inventory.start()
@@ -515,7 +613,7 @@ class R4DaemonControl:
                     await self._require(snapshot)
                     if inventory.failure is not None:
                         raise inventory.failure
-                    if self.clock() >= onboarding_at and (onboarding_task is None or onboarding_task.done()):
+                    if not self._draining and self.clock() >= onboarding_at and (onboarding_task is None or onboarding_task.done()):
                         onboarding_task = asyncio.create_task(self._continue_onboarding())
                         onboarding_at = self.clock() + 5
                     lane_renew_at = self.execution.renewal_deadline()
@@ -586,6 +684,11 @@ class R4DaemonControl:
     async def _run(self):
         from nexus_connector_core import RuntimeAutomation, RuntimeAutomationPolicy
         async def cycle():
+            if self._draining:
+                # Never create a replacement link while operator drain owns
+                # the instance. Existing failed-link containment is separate.
+                await self._stopped.wait()
+                return
             self.attempts += 1
             if self.cleanup_pending and self.connection is not None:
                 await self.connection.close()
