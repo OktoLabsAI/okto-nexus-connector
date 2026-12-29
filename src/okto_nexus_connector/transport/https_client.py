@@ -1112,14 +1112,19 @@ class NexusHTTPClient:
                      "binding_revision", "credential_epoch")
         fields = {"scope", "connection_generation", "lifecycle_state", "process_state", "ownership",
                   "lease_state", "durable_release_pending", "control_available", "last_observed_at"}
+        # Why and when Nexus ended the session. Servers before 0.3.2 do not send them.
+        optional = {"containment_reason": 80, "contained_at": 64}
         scope = payload.get("scope")
-        valid = (set(payload) == fields and type(scope) is dict and set(scope) == set(ids + revisions)
+        valid = (fields <= set(payload) <= fields | set(optional)
+            and type(scope) is dict and set(scope) == set(ids + revisions)
             and all(type(scope.get(name)) is str and 1 <= len(scope[name]) <= 160 for name in ids)
             and all(type(scope.get(name)) is int and scope[name] >= 1 for name in revisions)
             and scope["session_id"] == session_id and scope["executor_id"] == executor_id
             and all(type(payload.get(name)) is str and 1 <= len(payload[name]) <= 160
                     for name in ("lifecycle_state", "process_state", "ownership", "lease_state"))
             and all(type(payload.get(name)) is bool for name in ("durable_release_pending", "control_available"))
+            and all(payload.get(name) is None or type(payload[name]) is str and 1 <= len(payload[name]) <= limit
+                    for name, limit in optional.items())
             and (payload["connection_generation"] is None or
                  type(payload["connection_generation"]) is int and payload["connection_generation"] >= 1))
         stamp = payload.get("last_observed_at")
