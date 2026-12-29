@@ -87,7 +87,8 @@ async def test_public_cli_session_reads_never_call_legacy_daemon(session, monkey
     assert await run_runtime(args, Output(json_mode=True), store.path.parent) == {"sessions": [view]}
 
 
-@pytest.mark.parametrize("fault", [None, "scope", "extra", "boolean", "revision", "timestamp", "wire"])
+@pytest.mark.parametrize("fault", [None, "ended", "not_ended", "scope", "extra", "boolean", "revision",
+                                   "timestamp", "reason", "wire"])
 async def test_session_transport_validates_closed_shape_and_revision(fault):
     scope = dict(server_id="server", executor_id="executor", binding_id="binding", agent_id="agent",
         workspace_id="workspace", workspace_binding_id="workspace-binding", session_id="session",
@@ -97,6 +98,9 @@ async def test_session_transport_validates_closed_shape_and_revision(fault):
         ownership="UNKNOWN", lease_state="ACTIVE", durable_release_pending=False,
         control_available=True, last_observed_at="2026-10-01T00:00:00Z")
     if fault == "scope": scope["session_id"] = "foreign"
+    if fault == "ended": view.update(containment_reason="runtime_exited", contained_at="2026-10-01T00:00:00Z")
+    if fault == "not_ended": view.update(containment_reason=None, contained_at=None)
+    if fault == "reason": view["containment_reason"] = 1
     if fault == "extra": view["secret"] = "unexpected"
     if fault == "boolean": view["control_available"] = 1
     if fault == "revision": scope["credential_epoch"] = True
@@ -109,7 +113,7 @@ async def test_session_transport_validates_closed_shape_and_revision(fault):
             "X-Nexus-Connections-Revision": "old" if fault == "wire" else MANAGEMENT_REVISION})
     async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
         async with NexusHTTPClient("https://nexus.test", client=client) as http:
-            if fault is None:
+            if fault in (None, "ended", "not_ended"):
                 assert await http.get_r4_session("test-key", session_id="session", executor_id="executor") == view
             else:
                 with pytest.raises(ConnectorError):
