@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 
 from ...errors import ConnectorError
@@ -46,7 +45,10 @@ async def _dispatch(args, output: Output):
         return await run_harness_config(args, output, root)
     if command == "connect":
         from .connect import run_connect
-        return await run_connect(args, output, root)
+        from .connect_terminal import offer_terminal, validate_terminal_request
+        validate_terminal_request(args, output)
+        result = await run_connect(args, output, root)
+        return offer_terminal(args, output, result)
     if command == "identity":
         from .identity import run_identity
         return await run_identity(args, output, root)
@@ -84,4 +86,6 @@ async def _dispatch(args, output: Output):
 def _state_dir(args) -> Path:
     from ...platform import paths
     explicit = getattr(args, "state_dir", None)
+    if args.command in {'service', 'status', 'logs', 'doctor'} or (args.command == 'daemon' and args.subcommand in {'status', 'stop', 'recover-start'}):
+        return (Path(explicit).expanduser() if explicit is not None else paths.default_state_dir()).resolve()
     return paths.state_dir(explicit)

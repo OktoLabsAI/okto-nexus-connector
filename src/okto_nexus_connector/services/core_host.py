@@ -12,15 +12,19 @@ candidate and workspace root.
 from __future__ import annotations
 
 import asyncio
+import sys
 import time
 import weakref
+from contextlib import asynccontextmanager
+from functools import wraps
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from types import FunctionType
 from typing import Mapping
 
 from nexus_connector_core import (
-    InstallationCandidate, LocalRuntimeCore, SQLiteOwnedSlotLedger,
+    ClaudeTerminalFreshGrant, reviewed_claude_terminal_candidate,
+    InstallationCandidate, LocalRuntimeCore, NativeSessionOwnerProof, NativeSessionTarget, SQLiteOwnedSlotLedger,
     create_runtime, ExecutionCapacity, CoreError,
     require_audit_snapshot_not_rolled_back,
 )
@@ -32,6 +36,7 @@ from nexus_connector_core.installation import (
 )
 from nexus_connector_core.journal import JournalLimits, SQLiteJournal, open_journal
 from nexus_connector_core.ports import SecretResolver
+from nexus_connector_core.pi_extension_resource import reviewed_pi_renderer_build
 
 from ..errors import ConnectorError
 from ..platform import paths
@@ -108,6 +113,17 @@ def make_environment(resolver: LaunchSecretResolver, overlay: LaunchOverlay):
     return environment
 
 
+def _owned_composition(method):
+    @wraps(method)
+    async def invoke(self, *args, **kwargs):
+        self._pending_compositions += 1
+        try:
+            return await method(self, *args, **kwargs)
+        finally:
+            self._pending_compositions -= 1
+    return invoke
+
+
 class CoreRuntimeHost:
     """Builds and owns Core runtime instances for the daemon."""
 
@@ -146,6 +162,76 @@ class CoreRuntimeHost:
         self._ledger_task = None
         self._shutdown_task = None
         self._stores_closing = False
+        self._draining = False
+        self._drain_unknown = False
+        self._pending_compositions = 0
+        self._defer_store_close = False
+
+    def defer_store_close(self):
+        """Retain stores while the daemon joins its admitted readers/producers."""
+        self._defer_store_close = True
+
+    async def finish_drain_observation(self):
+        if self._runtimes or self._capacity_services:
+            return False
+        self._stores_closing = True
+        try:
+            await self._close_empty_stores()
+            self._defer_store_close = False
+            return True
+        finally:
+            self._stores_closing = False
+
+    def begin_drain(self):
+        """Fence composition and productive Core admissions without closing owners."""
+        self._draining = True
+        for runtime in self._runtimes.values():
+            try:
+                runtime.begin_drain()
+            except Exception:
+                self._drain_unknown = True
+
+    async def drain_status(self):
+        if not self._draining:
+            return {'state': 'RUNNING', 'quiescent': False}
+        if self._drain_unknown:
+            return {'state': 'UNKNOWN', 'quiescent': False}
+        if self._pending_compositions:
+            return {'state': 'BUSY', 'quiescent': False}
+        selected = tuple(self._runtimes.values())
+        try:
+            if not selected:
+                if self._journal is None:
+                    if self._journal_path.exists():
+                        return {'state': 'UNKNOWN', 'quiescent': False}
+                else:
+                    facts = await self._journal.drain_snapshot()
+                    if (facts.get('truncated') is not False or any(
+                            facts.get(name) != [] for name in ('claims', 'operations', 'streams'))):
+                        return {'state': 'UNKNOWN', 'quiescent': False}
+            reports = []
+            for runtime in selected:
+                report = await runtime.drain_status()
+                if not isinstance(report, dict) or report.get('state') not in {'QUIESCENT', 'BUSY', 'UNKNOWN'}:
+                    return {'state': 'UNKNOWN', 'quiescent': False}
+                reports.append(report)
+            if any(owner.pending_count for owner in self._native_action_owners.values()):
+                return {'state': 'BUSY', 'quiescent': False}
+            if any(runtime.drain_revision() != report.get('activity_revision')
+                   for runtime, report in zip(selected, reports)):
+                return {'state': 'UNKNOWN', 'quiescent': False}
+            if selected:
+                # These instances are composed above with this host's one
+                # physical journal. Only Core may resolve sibling claims.
+                from nexus_connector_core import combine_drain_status
+                combined = combine_drain_status(reports)
+                if combined.get('quiescent') is not True or combined.get('state') != 'QUIESCENT':
+                    return {'state': combined.get('state', 'UNKNOWN'), 'quiescent': False}
+        except Exception:
+            return {'state': 'UNKNOWN', 'quiescent': False}
+        if selected != tuple(self._runtimes.values()):
+            return {'state': 'BUSY', 'quiescent': False}
+        return {'state': 'QUIESCENT', 'quiescent': True}
 
     # -- shared installation stores -------------------------------------
 
@@ -367,25 +453,31 @@ class CoreRuntimeHost:
     # -- runtime composition ------------------------------------------------
 
     async def approved_launch(self, store, *, frame, candidates, capability=None, http=None,
-                              capability_metadata=None, opening=None):
+                              capability_metadata=None, opening=None, claude_presentation_enabled=False):
         from .launch_configuration import approved_launch_setup
         from nexus_connector_core import encode_r4_frame
         candidates = tuple(candidates)
         setup = await approved_launch_setup(store, self._vault, frame=frame, candidates=candidates,
                                             capability=capability, http=http, capability_metadata=capability_metadata,
-                                            tool_root=self.root / 'runtime' / 'r4-mcp', opening=opening)
+                                            tool_root=self.root / 'runtime' / 'r4-mcp', opening=opening,
+                                            claude_presentation_enabled=claude_presentation_enabled)
         self._qualified_environments[setup.environment] = (
             store, encode_r4_frame(frame), candidates, setup.opening_selection)
         return setup
 
+    @_owned_composition
     async def build_r4(self, store, *, frame, candidates, environment, factory=None,
-                       native_action_factory=None, opening_selection=None):
+                       native_action_factory=None, opening_selection=None, pi_presentation_enabled=False,
+                       claude_presentation_enabled=False, saved_codex=None, codex_owned_home=None,
+                       saved_claude=None, claude_resume_profile=None, saved_pi=None):
         """Compose an R4 runtime only from the approved host realization.
 
         Composition is effect-free and does not install execution authority.
         The connection owner must install the canonical lease before prepare.
         Revalidate after shared-store waits and around the environment callback.
         """
+        if self._draining:
+            raise CoreError('RUNTIME_DRAINING', 'runtime_composition', retry_safe=True)
         from .execution_selection import (resolve_execution_selection,
                                           revalidate_opening_selection)
         from nexus_connector_core.native_action_socket import PiNativeActionOwner
@@ -416,9 +508,12 @@ class CoreRuntimeHost:
         if await resolve(opening=selection) != selection:
             raise ConnectorError('PROFILE_DRIFT', 'runtime_composition', 'The approved execution selection changed.')
         self._require_stores(journal=journal, ledger=ledger)
+        if self._draining:
+            raise CoreError('RUNTIME_DRAINING', 'runtime_composition', retry_safe=True)
         existing = self._runtimes.get(key)
         if existing is not None:
-            if (self._execution_selections.get(key) != selection
+            if (saved_codex is not None or saved_claude is not None or saved_pi is not None
+                    or self._execution_selections.get(key) != selection
                     or self._native_action_factories.get(key) is not native_action_factory):
                 raise ConnectorError('OPERATION_CONFLICT', 'runtime_composition', 'The runtime has a different opening selection.')
             return existing
@@ -433,12 +528,88 @@ class CoreRuntimeHost:
             if not qualified_environment and await resolve() != selection:
                 raise ConnectorError('PROFILE_DRIFT', 'runtime_environment', 'The approved execution selection changed.')
             return value
+        async def resumed_environment(prepared):
+            return await saved_codex.environment(checked_environment, prepared, codex_owned_home)
         native_owner = None
         async def native_launch(prepared, session_id, context):
             if native_owner is None:
                 raise ConnectorError("BINDING_NOT_AUTHORIZED", "native_action_launch")
             return await native_owner.launch(prepared, session_id, context)
-        runtime = create_runtime(journal=journal, environment=checked_environment,
+        candidate = selection.candidate
+        hosted_pi = (pi_presentation_enabled and factory is None and candidate.adapter_id == 'pi_rpc'
+            and candidate.launch_script and reviewed_pi_renderer_build(
+                candidate.version, sys.platform, candidate.architecture, candidate.build_identity))
+        hosted_claude = (claude_presentation_enabled and factory is None and qualified_environment
+                         and reviewed_claude_terminal_candidate(candidate))
+
+        async def claude_profile_guard(prepared, profile):
+            from nexus_connector_core.native.claude_terminal_profile import observe_claude_resume_profile
+            from .launch_configuration import _resolve
+
+            _, approved = await asyncio.to_thread(_resolve, store, decode_r4_frame(encoded),
+                                                   candidates, running=(selection,))
+            home = profile['state_home']
+
+            def require_current():
+                try:
+                    if _resolve(store, decode_r4_frame(encoded), candidates, running=(selection,)) != (selection, approved):
+                        raise CoreError('PROFILE_DRIFT', 'claude_terminal_open', retry_safe=True)
+                except ConnectorError:
+                    raise CoreError('PROFILE_DRIFT', 'claude_terminal_open', retry_safe=True) from None
+                if observe_claude_resume_profile(home, prepared.cwd) != profile:
+                    raise CoreError('PROFILE_DRIFT', 'claude_terminal_open', retry_safe=True)
+            return require_current
+
+        async def claude_grant(prepared, session_id, context, child_environment):
+            from nexus_connector_core.native.claude_terminal_profile import capture_claude_resume_profile
+
+            profile = await asyncio.to_thread(capture_claude_resume_profile, prepared, child_environment)
+            if profile is None:
+                return None
+            fields = ('server_id', 'executor_id', 'binding_id', 'agent_id', 'workspace_id',
+                      'session_owner_generation', 'authorization_revision', 'configuration_revision')
+            approved_frame = decode_r4_frame(encoded)
+            if session_id != selection.session_id or any(
+                    getattr(context, name) != approved_frame[name] for name in fields):
+                raise CoreError('STALE_GENERATION', 'claude_terminal_open', retry_safe=True)
+            require_current = await claude_profile_guard(prepared, profile)
+            home = profile['state_home']
+            return ClaudeTerminalFreshGrant(home, session_id, *(getattr(context, field) for field in fields),
+                prepared.profile_fingerprint, prepared.root_fingerprint, require_current,
+                question_only=profile.get('question_only') is True, read_approval=profile.get('read_approval') is True)
+
+        async def resumed_claude_grant(prepared, session_id, context):
+            guard = await claude_profile_guard(prepared, claude_resume_profile)
+            return await saved_claude.grant(prepared, session_id, context, profile=claude_resume_profile,
+                                            require_profile_current=guard)
+
+        async def resumed_pi_grant(prepared, session_id, context, child_environment):
+            from .launch_configuration import _resolve
+
+            approved_frame = decode_r4_frame(encoded)
+            try:
+                _, approved = await asyncio.to_thread(_resolve, store, approved_frame, candidates, running=(selection,))
+            except ConnectorError:
+                raise CoreError('PROFILE_DRIFT', 'saved_pi_resume', retry_safe=True) from None
+
+            def require_profile_current():
+                try:
+                    if _resolve(store, approved_frame, candidates, running=(selection,)) == (selection, approved):
+                        return
+                except ConnectorError:
+                    pass
+                raise CoreError('PROFILE_DRIFT', 'saved_pi_resume', retry_safe=True)
+
+            return await saved_pi.grant(prepared, session_id, context, child_environment,
+                                        require_profile_current=require_profile_current)
+
+        if saved_pi is not None and not hosted_pi:
+            raise CoreError('CAPABILITY_UNSUPPORTED', 'saved_pi_resume', retry_safe=True)
+        if saved_claude is not None and (not hosted_claude or claude_resume_profile is None):
+            raise CoreError('CAPABILITY_UNSUPPORTED', 'saved_claude_resume', retry_safe=True)
+
+        runtime = create_runtime(journal=journal, environment=(checked_environment if saved_codex is None
+                                                               else resumed_environment),
             # The approved binding and local consent select this exact entry.
             # Preserve passive inventory evidence; only this scoped runtime
             # receives the selected candidate required by Core.prepare.
@@ -447,7 +618,12 @@ class CoreRuntimeHost:
             native_factory=factory, owned_slot_ledger=ledger,
             capacity_enabled=self.capacity_enabled,
             native_approvals_from_lease=True,
-            pi_native_action=native_launch if native_action_factory is not None else None)
+            **({'codex_resume': saved_codex.grant} if saved_codex is not None else {}),
+            pi_native_action=native_launch if native_action_factory is not None else None,
+            **({'claude_fresh': claude_grant} if hosted_claude else {}),
+            **({'claude_resume': resumed_claude_grant} if saved_claude is not None else {}),
+            **({'pi_hosted_rpc': True} if hosted_pi else {}),
+            **({'pi_saved_resume': resumed_pi_grant} if saved_pi is not None else {}))
         if native_action_factory is not None:
             native_owner = native_action_factory(runtime)
             if not isinstance(native_owner, PiNativeActionOwner):
@@ -459,6 +635,7 @@ class CoreRuntimeHost:
         self._execution_selections[key] = selection
         return runtime
 
+    @_owned_composition
     async def build(self, binding: BindingRecord, *, environment,
                     factory=None, session_id: str | None = None
                     ) -> LocalRuntimeCore:
@@ -475,6 +652,8 @@ class CoreRuntimeHost:
         contract tests; production always gets the real copied-adapter
         factory inside the Core.
         """
+        if self._draining:
+            raise CoreError('RUNTIME_DRAINING', 'runtime_composition', retry_safe=True)
         key = BindingKey(binding.server_id, binding.binding_id)
         if session_id is not None:
             key = BindingKey(key.server_id,
@@ -486,6 +665,8 @@ class CoreRuntimeHost:
         journal = await self.ensure_journal()
         ledger = await self.ensure_ledger()
         self._require_stores(journal=journal, ledger=ledger)
+        if self._draining:
+            raise CoreError('RUNTIME_DRAINING', 'runtime_composition', retry_safe=True)
         runtime = create_runtime(
             journal=journal,
             environment=environment,
@@ -509,6 +690,118 @@ class CoreRuntimeHost:
         matches = [runtime for key, runtime in self._runtimes.items()
                    if isinstance(key, BindingKey) and key.binding_id == binding_id]
         return matches[0] if len(matches) == 1 else None
+
+    def _existing_presentation_runtime(self, scope: Mapping, stage: str):
+        if self._draining:
+            raise CoreError('RUNTIME_DRAINING', stage)
+        if not isinstance(scope, Mapping):
+            raise CoreError('VALIDATION_ERROR', stage)
+        identity = tuple(scope.get(field) for field in ('server_id', 'executor_id', 'binding_id', 'session_id'))
+        if any(type(value) is not str or not 1 <= len(value) <= 160 or not value.isprintable() for value in identity):
+            raise CoreError('VALIDATION_ERROR', stage)
+        key = ExecutionRuntimeKey(*identity)
+        runtime = self._runtimes.get(key)
+        if runtime is None:
+            raise CoreError('SESSION_UNKNOWN', stage)
+        return key, runtime
+
+    async def prove_r4_native_session(
+            self, scope: Mapping, target: NativeSessionTarget, *,
+            connection_id: str, connection_generation: int) -> NativeSessionOwnerProof:
+        """Resolve an existing R4 runtime in this host without composing a new one."""
+        stage = 'native_session_proof'
+        key, runtime = self._existing_presentation_runtime(scope, stage)
+        proof = await runtime.prove_live_native_session(
+            scope, target, connection_id=connection_id, connection_generation=connection_generation)
+        if self._draining or self._runtimes.get(key) is not runtime:
+            raise CoreError('STALE_GENERATION', stage)
+        return proof
+
+    async def read_r4_codex_thread(
+            self, scope: Mapping, target: NativeSessionTarget, thread_id: str, *,
+            connection_id: str, connection_generation: int) -> dict:
+        """Read metadata through the exact registered Core runtime."""
+        stage = 'native_presentation_read'
+        key, runtime = self._existing_presentation_runtime(scope, stage)
+        result = await runtime.read_live_codex_thread(scope, target, thread_id,
+            connection_id=connection_id, connection_generation=connection_generation)
+        if self._draining or self._runtimes.get(key) is not runtime:
+            raise CoreError('STALE_GENERATION', stage)
+        return result
+
+    def saved_codex_workspace(self, key, runtime):
+        from nexus_connector_core.native.codex_rollout import CODEX_SAVED_HISTORY_BUILD
+
+        selection = self._execution_selections.get(key)
+        if self._draining or self._runtimes.get(key) is not runtime or selection is None:
+            return None
+        candidate = selection.candidate
+        if (candidate.adapter_id != 'codex_app_server'
+                or (candidate.version, sys.platform, candidate.architecture, candidate.fingerprint)
+                != CODEX_SAVED_HISTORY_BUILD):
+            return None
+        return selection.workspace_root
+
+    async def prove_r4_pi_presentation(self, scope, target, *, connection_id, connection_generation):
+        stage = 'pi_presentation'
+        key, runtime = self._existing_presentation_runtime(scope, stage)
+        await runtime.prove_live_pi_renderer(scope, target, connection_id=connection_id,
+                                            connection_generation=connection_generation)
+        if self._draining or self._runtimes.get(key) is not runtime:
+            raise CoreError('STALE_GENERATION', stage)
+
+    @asynccontextmanager
+    async def open_r4_pi_presentation(self, scope, target, *, connection_id, connection_generation,
+                                      columns, rows, editor):
+        stage = 'pi_presentation'
+        key, runtime = self._existing_presentation_runtime(scope, stage)
+        open_native = runtime.open_live_pi_editor if editor else runtime.open_live_pi_renderer
+
+        def verify():
+            if self._draining or self._runtimes.get(key) is not runtime:
+                raise CoreError('STALE_GENERATION', stage)
+
+        async with open_native(scope, target, connection_id=connection_id, connection_generation=connection_generation,
+                               columns=columns, rows=rows) as native:
+            verify()
+
+            async def read():
+                verify()
+                value = await native.read_event() if editor else await anext(native, None)
+                verify()
+                return value
+
+            async def edit(key, *, text):
+                verify()
+                await native.edit(key, text=text)
+                verify()
+
+            yield read, edit if editor else None
+
+    async def prove_r4_claude_presentation(self, scope, target, **channel):
+        async with self.open_r4_claude_presentation(scope, target, **channel):
+            pass
+
+    @asynccontextmanager
+    async def open_r4_claude_presentation(self, scope, target, *, connection_id, connection_generation):
+        stage = 'claude_presentation'
+        key, runtime = self._existing_presentation_runtime(scope, stage)
+
+        def verify():
+            if self._draining or self._runtimes.get(key) is not runtime:
+                raise CoreError('STALE_GENERATION', stage)
+
+        async with runtime.open_live_claude_terminal(scope, target, connection_id=connection_id,
+                                                     connection_generation=connection_generation) as frames:
+            verify()
+
+            async def read():
+                verify()
+                value = await anext(frames, None)
+                verify()
+                return value
+
+            yield read, None
 
     @property
     def _journals(self) -> list[SQLiteJournal]:
@@ -654,7 +947,12 @@ class CoreRuntimeHost:
             pass
         # These stores belong to the installation, not a single connection.
         # An executor reconnect must not close a sibling's pending composition.
-        if _scope is None and not self._runtimes and not self._capacity_services:
+        if _scope is None and not self._defer_store_close:
+            await self._close_empty_stores()
+        return outcomes
+
+    async def _close_empty_stores(self):
+        if not self._runtimes and not self._capacity_services:
             if self._journal is not None:
                 await self._journal.aclose()
                 self._journal = None
@@ -663,8 +961,6 @@ class CoreRuntimeHost:
                 await self._ledger.aclose()
                 self._ledger = None
             self._ledger_task = None
-        return outcomes
-
     async def storage_status(self):
         """Journal-level storage observation (diagnostics only)."""
         from nexus_connector_core.discovery import fingerprint

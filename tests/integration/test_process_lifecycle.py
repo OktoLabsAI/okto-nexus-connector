@@ -140,7 +140,7 @@ async def test_cli_exit_does_not_stop_daemon(tmp_path: Path):
             except (ValueError, KeyError, TypeError):
                 refusal = {}
             if (refusal.get("code") == "DAEMON_UNAVAILABLE" and
-                    "Job Object breakaway" in refusal.get("message", "")):
+                    "refused an independent daemon" in refusal.get("message", "")):
                 pytest.skip("The Windows runner prohibits independent Job Object breakaway")
         assert started.returncode == 0, started.stderr or started.stdout
         readiness = await _wait_live(lock)

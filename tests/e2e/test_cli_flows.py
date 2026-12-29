@@ -23,6 +23,7 @@ import pytest
 from okto_nexus_connector.daemon import manager
 from okto_nexus_connector.daemon.lock import InstanceLock, wait_for_readiness
 from okto_nexus_connector.platform import paths
+from okto_nexus_connector.storage.state_store import StateStore
 
 from tests.fakes.http_peer import FakeAgent, FakeBinding, FakeNexusHTTPPeer
 
@@ -95,12 +96,17 @@ async def test_cli_identity_connect_and_daemon(tmp_path: Path, fake_server, fore
     binary.write_bytes(b"e2e synthetic binary")
     binary.chmod(binary.stat().st_mode | 0o100)
 
-    # 1. identity add via protected stdin entry (with vault approval)
-    result = await run_cli(root, "--json", "identity", "add", "--server", url,
-                           "--agent", AGENT, "--alias", "work",
-                           "--credential-stdin",
-                           stdin=f"y\n{KEY}\n")
-    assert result.returncode == 0, result.stderr
+    # 1. identity add via protected stdin entry. File storage needs its own
+    # approval first, so the key is never read before that decision.
+    add = ("--json", "identity", "add", "--server", url, "--agent", AGENT,
+           "--alias", "work", "--credential-stdin")
+    result = await run_cli(root, *add, stdin=f"{KEY}\n")
+    assert result.returncode != 0
+    assert json.loads(result.stdout)["error"]["code"] == "APPROVAL_REQUIRED"
+    StateStore(paths.state_file(root)).update(
+        lambda state: state.preferences.update({"vault.fallback_file.approved": True}))
+    result = await run_cli(root, *add, stdin=f"{KEY}\n")
+    assert result.returncode == 0, result.stdout
     payload = json.loads(result.stdout)
     assert payload["agent_id"] == AGENT and payload["created"] is True
 
