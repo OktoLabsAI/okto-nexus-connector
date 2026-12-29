@@ -3,6 +3,7 @@ from dataclasses import replace
 import os
 from pathlib import Path
 import subprocess
+import sys
 import time
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -296,6 +297,7 @@ def test_windows_same_birth_process_observation_never_grants_termination():
     assert service_supervision.process_state({**identity, 'birth_token': 'filetime:1'}) == 'exited'
 
 
+@pytest.mark.skipif(sys.prefix == sys.base_prefix, reason='Needs the redirector of a virtual environment')
 @pytest.mark.parametrize('stop_before_handshake', [False, True])
 def test_real_venv_redirector_handshake_before_benign_bootstrap_and_both_exits(selected, monkeypatch, stop_before_handshake):
     """Own Python fixture only: no service, Task Scheduler mutation or provider."""

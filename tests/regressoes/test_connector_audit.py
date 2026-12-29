@@ -1053,9 +1053,11 @@ def test_20_launchd_plist_uses_dictionary_and_boolean_types(tmp_path):
         "launchd artifact lost the selected state root"
 
 
-def test_21_windows_autostart_preserves_custom_state_directory(tmp_path):
+def test_21_windows_autostart_preserves_custom_state_directory(tmp_path, monkeypatch):
+    import platform
     from okto_nexus_connector.platform import service_install
-    command = service_install._schtasks_create(tmp_path)
+    monkeypatch.setattr(platform, "system", lambda: "Windows")
+    command = service_install.plan(tmp_path).command
     joined = " ".join(command)
     assert str(tmp_path) in joined, \
         f"scheduled task loses selected state root: {joined}"

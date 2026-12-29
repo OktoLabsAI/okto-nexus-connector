@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import platform
 from pathlib import Path
 
@@ -58,7 +59,8 @@ def test_windows_task_is_logon_scoped(tmp_path: Path, monkeypatch):
     plan = service_install.plan(tmp_path)
     assert plan.name.startswith('OktoNexus-connector-')
     assert plan.instance_id.startswith('svc_')
-    assert plan.command[0].lower().endswith('pythonw.exe')
+    if os.name == 'nt':  # The windowless interpreter exists only on Windows.
+        assert plan.command[0].lower().endswith('pythonw.exe')
     assert '--state-dir' in plan.command and str(tmp_path.resolve()) in plan.command
     assert plan.survives_logout is False  # honest: runs at logon only
     assert plan.survives_boot is False

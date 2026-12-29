@@ -118,7 +118,9 @@ def test_failed_preownership_supervised_attempt_is_actionable_without_relaunch(s
     assert [call[0] for call in tasks.calls].count('start') == 1
     assert (root / CONTROL).read_bytes() == before
     stopped = manager.stop(root, timeout=1)
-    assert stopped['stopped'] and stopped['shutdown_outcome'] == 'drained'
+    # Only the supervisor stopped: no runtime reported a completed drain.
+    assert stopped['stopped'] and stopped['shutdown_outcome'] == 'unconfirmed'
+    assert stopped['runtime_work_settlement'] == 'not_asserted'
     assert service.control(receipt)['desired'] == 'draining'
     assert asyncio.run(run(root, receipt['token'], supervised=True, service=service)) == 0
     assert [call[0] for call in tasks.calls].count('start') == 1
@@ -308,7 +310,9 @@ def test_enable_absent_instance_does_not_create_state(tmp_path, capsys):
     root = tmp_path / 'absent'
     assert main(['--state-dir', str(root), 'service', 'enable', '--json']) != 0
     result = json.loads(capsys.readouterr().out)
-    assert 'USER_SERVICE_NOT_INSTALLED' in json.dumps(result)
+    # Only Windows has a managed user service to enable.
+    expected = 'USER_SERVICE_NOT_INSTALLED' if os.name == 'nt' else 'CAPABILITY_UNSUPPORTED'
+    assert expected in json.dumps(result)
     assert not root.exists()
 
 
