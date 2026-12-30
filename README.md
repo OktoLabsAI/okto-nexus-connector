@@ -1,12 +1,12 @@
 # Okto Nexus Connector
 
-Run Codex, Claude Code or Pi on the Connector computer while Nexus coordinates the agent. The CLI configures the connection; the daemon maintains it and runs the harness through Core.
+Let a Nexus on another computer use the harnesses of this one: Claude Code, Codex, Antigravity and Pi. The CLI makes the connection; the daemon keeps it and runs the harnesses through Core.
 
 ## Install
 
-Python 3.11 or newer is required. This checkout is `0.0.14` and requires `okto-nexus-connector-core==0.0.15`.
+Python 3.11 or newer is required. This checkout is `0.0.17` and requires `okto-nexus-connector-core==0.0.18`.
 
-Install the published release with `python -m pip install okto-nexus-connector==0.0.11`.
+Install the published release with `uv tool install okto-nexus-connector` or `python -m pip install okto-nexus-connector`.
 
 From a checkout, using the included Core wheel:
 
@@ -20,7 +20,24 @@ For supplied release wheels, install the exact Core wheel and Connector wheel wi
 
 Windows, Linux and macOS have platform-specific execution backends. Native execution still requires a successful containment preflight and a qualified harness installation. Discovery alone does not prove runtime readiness.
 
-## First connection
+## Connect this computer to a Nexus
+
+This is the usual way, for macOS and Linux with Nexus 0.5.0 or newer. Install and sign in to your harnesses first.
+
+1. In Nexus, open **Agents** and select **Connect a computer**. It shows this command with its address:
+
+```sh
+okto-nexus-connector connect 192.168.0.146:8210 --name studio
+```
+
+2. Compare the code of both screens, answer `y` here and select **Allow** in Nexus.
+3. In Nexus, choose this computer when you create an agent. Its folders, sessions, models and terminals appear there.
+
+Without `--name`, Nexus chooses a name. The connection comes back by itself and never stops trying. Use `status` to see it, `reconnect` to try now, and run the same command again for another name or address. More in the [CLI guide](docs/cli.md#connect-this-computer-to-a-nexus).
+
+## Connect one agent with its key
+
+Use this way on Windows, or when an agent needs time limits and approvals for its work.
 
 1. In Nexus, create/select the agent, obtain its canonical agent key and select **Remote** execution.
 2. On the computer that will run the harness, install the harness and complete its provider login.

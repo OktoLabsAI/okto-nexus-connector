@@ -17,6 +17,15 @@ daemon -> R4 HTTP management + outbound WSS -> Nexus canonical authority
                  +-> direct HTTP tools/native domain bridge -> Nexus
 ```
 
+## Computers that Nexus uses directly
+
+`connect ADDRESS` makes a second, simpler kind of connection, for the persistent agents of Nexus 0.5.0 and newer.
+`links/service.py` keeps one Core `console.Machine` for each Nexus and one outbound WebSocket. Core has both ends of the
+protocol: numbered questions that run once, answers that stay until the other side confirmed them, and terminal output with
+positions, so that a new connection continues where the last one stopped. `links/gateway.py` gives the harnesses the MCP tools
+of Nexus through the loopback address. This path does not use bindings, leases, tickets or the Core journal, which the rest of this
+document describes.
+
 ## Authority and ownership
 
 One daemon owns a state directory under the OS account's permissions and a lock
