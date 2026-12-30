@@ -14,6 +14,7 @@ import json
 
 import asyncio
 import logging
+import os
 import time
 from collections import defaultdict
 from functools import wraps
@@ -297,6 +298,9 @@ class EventBridge:
 
 
 class DaemonApp:
+    #: Nexus installations that use the harnesses of this computer. A console needs a POSIX system.
+    links = None
+
     def __init__(self, root: Path, *, ipc_transport: str = 'auto', acquired_lock=None, supervisor='foreground', stop_latch=None):
         root = root.resolve()
         if acquired_lock is not None and (not acquired_lock.held or acquired_lock.run_dir != root / 'run'):
@@ -326,6 +330,9 @@ class DaemonApp:
         self.transports: dict[str, NXLTransport] = {}
         self.r4_controls = {}
         self.r4_executions = {}
+        if os.name == 'posix':
+            from ..links.service import LinkService
+            self.links = LinkService(root)
         self.ipc = IPCServer(self.dispatch)
         self.lock = acquired_lock or InstanceLock(paths.pid_dir(root))
         self.started_at = time.time()
@@ -386,6 +393,8 @@ class DaemonApp:
                 started_at=_now(), connector_version=__version__,
                 instance_id=self.service_identity, generation=self.service_generation))
             self._start_transports()
+            if self.links is not None:
+                await self.links.reload()
             self._audit_task = asyncio.create_task(
                 self._stage_audit_anchor(), name='connector-audit-anchor')
             logger.info("daemon ready (ipc=%s)", self.ipc.address)
@@ -437,6 +446,8 @@ class DaemonApp:
 
     def _begin_drain(self):
         self._draining = True
+        if self.links is not None:
+            self.links.begin_drain()
         for owner in (self.runtimes, self.host, *self.r4_controls.values(), *self.r4_executions.values()):
             try:
                 owner.begin_drain()
@@ -448,7 +459,7 @@ class DaemonApp:
         try:
             if getattr(self, '_drain_fence_failed', False):
                 return 'UNKNOWN'
-            if self._active_requests:
+            if self._active_requests or (self.links is not None and self.links.busy()):
                 return 'BUSY'
             report = await self.host.drain_status()
             if report.get('quiescent') is not True or report.get('state') != 'QUIESCENT':
@@ -504,6 +515,8 @@ class DaemonApp:
         # CN1/A08+CN-05.01: draining blocks NEW admissions at the edge
         # FIRST; queries and containment remain available.
         self._draining = True
+        if self.links is not None:
+            await self.links.shutdown()
         self.host.defer_store_close()
         self._audit_stop.set()
         if self._audit_task is not None:
@@ -1040,6 +1053,7 @@ class DaemonApp:
                 "runtimes": self.runtimes.status(),
                 "servers": [_profile_json(profile) for profile
                             in state.servers.values()],
+                "links": self.links.status() if self.links is not None else [],
                 "bindings": len(state.bindings),
                 "identities": len(state.identities),
             })
@@ -1116,6 +1130,12 @@ class DaemonApp:
             yield response_ok(request.seq, await self.runtimes.reconcile(
                 operation_ids=params.get("operation_ids", ()),
                 session_ids=params.get("session_ids", ())))
+        elif op == "links.reload":
+            if self.links is not None and not self._draining:
+                await self.links.reload()
+            yield response_ok(request.seq, {"links": self.links.status() if self.links is not None else []})
+        elif op == "links.reconnect":
+            yield response_ok(request.seq, {"links": self.links.reconnect() if self.links is not None else 0})
         elif op == "state.reload":
             await self.reload_state()
             yield response_ok(request.seq, {"reloaded": True})

@@ -43,6 +43,9 @@ async def _dispatch(args, output: Output):
     if command == 'harness-config':
         from .harness_config import run_harness_config
         return await run_harness_config(args, output, root)
+    if command == "connect" and args.address:
+        from .connect_computer import run_connect_computer
+        return await run_connect_computer(args, output, root)
     if command == "connect":
         from .connect import run_connect
         from .connect_terminal import offer_terminal, validate_terminal_request
