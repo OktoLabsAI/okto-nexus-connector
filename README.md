@@ -4,7 +4,7 @@ Let a Nexus on another computer use the harnesses of this one: Claude Code, Code
 
 ## Install
 
-Python 3.11 or newer is required. This checkout is `0.0.17` and requires `okto-nexus-connector-core==0.0.18`.
+Python 3.11 or newer is required. This checkout is `0.0.18` and requires `okto-nexus-connector-core==0.0.19`.
 
 Install the published release with `uv tool install okto-nexus-connector` or `python -m pip install okto-nexus-connector`.
 
