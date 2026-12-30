@@ -104,7 +104,7 @@ async def _join(args, output: Output, wire, link, wanted: str | None) -> str:
         output.line(f"  - start {installed or 'the coding agents that you install'} in any folder, and type in their terminals")
         output.line("  - see the names of folders, and the sessions that these programs keep")
         output.line(f"\n  {name}   {code}\n")
-        if not await asyncio.to_thread(confirm, f"Does Nexus show the code {code} for {name}?", non_interactive=False):
+        if not await asyncio.to_thread(confirm, f"Does Nexus show {name} with the code {code}?", non_interactive=False):
             raise ConnectorError("APPROVAL_REQUIRED", "connect", "This computer was not connected.",
                                  action="If Nexus shows another code, somebody else may be answering at this address.")
         output.line("Now choose Allow in Nexus.")

@@ -74,6 +74,8 @@ class Link:
             self._wire, _ = await open_wire(self.link.host, self.link.port, certificate=self.link.certificate)
         except LinkLost as error:
             raise LinkLost("Nexus does not answer at this address.") from error
+        # It has the certificate that this computer knows. A long question can come together with the welcome.
+        self._wire.trust()
         try:
             name, boot = await enter(self._wire, token=self.link.token, boot=self.machine.peer.boot, about=about(self.link.wanted))
             if name != self.link.name or self.link.wanted:
@@ -81,7 +83,6 @@ class Link:
                 await asyncio.to_thread(self._store.change, self.link.link_id, name=name, wanted=None)
             self.state, self.problem, self.connected_at, self.failures = "connected", None, time.time(), 0
             _LOG.info("Connected to Nexus at %s as %s.", self.link.address, name)
-            self._wire.trust()
             await self.machine.run(self._wire, boot)
         finally:
             self._wire.abort()

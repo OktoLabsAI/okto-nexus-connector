@@ -1,6 +1,7 @@
 """A Nexus on another computer uses the harnesses of this one, and what a lost connection changes here."""
 
 import asyncio
+import contextlib
 import json
 import os
 import sys
@@ -10,6 +11,7 @@ import pytest
 if os.name != "posix":
     pytest.skip("A console needs a POSIX system.", allow_module_level=True)
 
+from nexus_connector_core.console import link as link_module
 from nexus_connector_core.console.errors import ConsoleError
 from nexus_connector_core.console.harness import Launch
 from nexus_connector_core.console.pairing import digest
@@ -173,6 +175,85 @@ async def test_nothing_new_starts_while_the_connector_stops(links, nexus, tmp_pa
     links.begin_drain()
     with pytest.raises(ConsoleError, match="is stopping"):
         await terminal(nexus, tmp_path)
+
+
+class Relay:
+    """A network between the two sides. It delivers together what comes within ``hold`` seconds."""
+
+    def __init__(self, port):
+        self.to, self.hold, self.rate, self.tasks = port, 0, None, set()
+
+    async def start(self):
+        self.server = await asyncio.start_server(self._client, "127.0.0.1", 0)
+        self.port = self.server.sockets[0].getsockname()[1]
+        return self
+
+    async def _client(self, reader, writer):
+        try:
+            there = await asyncio.open_connection("127.0.0.1", self.to)
+        except OSError:
+            return writer.close()
+        for way in ((reader, there[1]), (there[0], writer)):
+            self.tasks.add(asyncio.create_task(self._carry(*way)))
+
+    async def _carry(self, reader, writer):
+        with contextlib.suppress(OSError):
+            while data := await reader.read(16 * 1024):
+                await asyncio.sleep(len(data) / self.rate if self.rate else self.hold)
+                if self.hold:
+                    with contextlib.suppress(TimeoutError):
+                        data += await asyncio.wait_for(reader.read(1024 * 1024), 0.01)
+                writer.write(data)
+                await writer.drain()
+        writer.close()
+
+    async def stop(self):
+        self.server.close()
+        for task in self.tasks:
+            task.cancel()
+        await asyncio.gather(*self.tasks, return_exceptions=True)
+
+
+@pytest.fixture
+async def relay(nexus, links):
+    await until(lambda: state(links)["state"] == "connected")
+    relay = await Relay(nexus.port).start()
+    links._store.change("one", port=relay.port)
+    await links.reload()
+    await until(lambda: len(nexus.hellos) == 2 and state(links)["state"] == "connected")
+    yield relay
+    await relay.stop()
+
+
+async def test_a_long_question_can_arrive_together_with_the_welcome(links, nexus, relay):
+    relay.hold = 0.05
+    nexus.host.peer.drop()
+    question = asyncio.create_task(nexus.host.peer.ask("unknown", {"text": "x" * 40_000}, patience=None))
+    with pytest.raises(ConsoleError, match="cannot do that yet"):
+        await asyncio.wait_for(question, 8)
+    assert len(nexus.hellos) == 3 and state(links)["failures"] == 0
+
+
+async def test_a_slow_network_is_not_a_lost_connection(links, nexus, relay, monkeypatch):
+    monkeypatch.setattr(link_module, "PING_SECONDS", 0.1)
+    monkeypatch.setattr(link_module, "SILENT_SECONDS", 0.6)
+    nexus.host.peer.drop()
+    await until(lambda: len(nexus.hellos) == 3 and state(links)["state"] == "connected")
+    relay.rate = 800_000
+    began = asyncio.get_running_loop().time()
+    with pytest.raises(ConsoleError, match="cannot do that yet"):
+        await asyncio.wait_for(nexus.host.peer.ask("unknown", {"text": "x" * 1_500_000}, patience=None), 15)
+    assert asyncio.get_running_loop().time() - began > 1.5 and len(nexus.hellos) == 3
+
+
+async def test_a_long_message_that_nobody_waits_for_any_more_leaves_the_connection(links, nexus, relay):
+    relay.rate = 2_000_000
+    question = asyncio.create_task(nexus.host.peer.ask("unknown", {"text": "x" * 1_000_000}))
+    await asyncio.sleep(0.1)
+    question.cancel()
+    with pytest.raises(ConsoleError, match="cannot do that yet"):
+        await asyncio.wait_for(nexus.host.peer.ask("unknown", {}), 8)
+    assert len(nexus.hellos) == 2
 
 
 def test_the_file_is_private_and_keeps_no_password(tmp_path, monkeypatch):

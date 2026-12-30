@@ -34,9 +34,10 @@ a compromise of this account. The controls are about who gets that power:
 
 - **First contact** — nothing is trusted before a person compared one code on both screens. The code covers
   the certificate of Nexus, the credential of this computer and one random number of each side. The computer
-  commits to its number before it sees the one of Nexus, so somebody in the middle has one try in about a
-  billion and cannot search for a matching code. Both sides ask the person: Nexus before it accepts the computer,
-  and this command before it trusts Nexus.
+  commits to its number before it sees the one of Nexus, so each try of somebody in the middle succeeds once in
+  about a billion, and Nexus stops the wait after 30 tries. Both sides ask the person: Nexus before it accepts the
+  computer, and this command before it trusts Nexus. Until then, the command shows nothing that came from the other
+  side, except a name that is valid.
 - **Later contacts** — the daemon accepts only the pinned certificate, whatever the address, and sends its
   credential only after that check. Nexus keeps a digest of the credential. A person can remove each computer alone.
 - **Local files** — `links.json` holds the credential and the environment of the harnesses, with access for the
