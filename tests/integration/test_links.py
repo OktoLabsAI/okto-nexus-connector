@@ -272,3 +272,49 @@ async def test_a_harness_that_left_does_not_leave_work_behind(tools):
     await until(lambda: tools.peer.asked)
     writer.close()
     await until(lambda: not tools._clients)
+
+
+@pytest.fixture
+def typed(nexus, tmp_path, monkeypatch):
+    """The command ``connect`` with a person who confirms the code. The daemon is not started."""
+    import io
+
+    from okto_nexus_connector.cli.commands import connect_computer
+    from okto_nexus_connector.cli.main import build_parser
+    from okto_nexus_connector.cli.output import Output
+    questions = []
+
+    async def nothing(*args):
+        pass
+
+    async def connected(root, link_id):
+        [link] = LinkStore(root).all()
+        return {"state": "connected", "problem": None, "name": link.name, "name_problem": None}
+
+    monkeypatch.setattr(connect_computer.sys, "stdin", type("Terminal", (), {"isatty": lambda self: True})())
+    monkeypatch.setattr(connect_computer, "confirm", lambda text, **options: questions.append(text) or True)
+    monkeypatch.setattr(connect_computer, "_start", nothing)
+    monkeypatch.setattr(connect_computer, "_wait", connected)
+
+    async def run(*words):
+        args = build_parser().parse_args(["connect", f"127.0.0.1:{nexus.port}", *words])
+        await connect_computer.run_connect_computer(args, Output(json_mode=False, stream=io.StringIO()), tmp_path)
+        return LinkStore(tmp_path).all()[0]
+
+    run.questions = questions
+    return run
+
+
+async def test_the_command_connects_once_and_keeps_the_name(nexus, typed, tmp_path):
+    nexus.allow.set()
+    link = await typed("--name", "studio")
+    assert (link.name, link.allowed, link.certificate) == ("studio", True, nexus.fingerprint)
+    assert nexus.codes[0] in typed.questions[0] and "token" not in nexus.hellos[0]
+    # A known computer needs no second approval, also with another name.
+    assert (await typed("--name", "desk")).wanted == "desk" and len(typed.questions) == 1
+    # After somebody removed it, the same computer asks again and proposes its name.
+    LinkStore(tmp_path).change(link.link_id, allowed=False, wanted=None)
+    for words in ((), ("--name", "studio")):
+        assert (await typed(*words)).name == "studio"
+        LinkStore(tmp_path).change(link.link_id, allowed=False)
+    assert [hello["name"] for hello in nexus.hellos[-2:]] == ["studio", "studio"]

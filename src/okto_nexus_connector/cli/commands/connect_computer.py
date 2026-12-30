@@ -63,7 +63,9 @@ async def run_connect_computer(args, output: Output, root: Path):
     try:
         if known is None or not known.allowed:
             store.save(link)  # A second try after a lost connection is still the same computer.
-            link = replace(link, name=await _join(args, output, wire, link), allowed=True, wanted=None)
+            # Nexus may have forgotten the name of a computer that it removed.
+            name = await _join(args, output, wire, link, args.name or link.name)
+            link = replace(link, name=name, allowed=True, wanted=None)
     except LinkLost as error:
         raise ConnectorError("SERVER_UNREACHABLE", "connect", "The connection to Nexus ended before the person allowed this computer.",
                              retry_safe=True, action="Run the same command again.") from error
@@ -90,7 +92,7 @@ async def run_connect_computer(args, output: Output, root: Path):
     return None
 
 
-async def _join(args, output: Output, wire, link) -> str:
+async def _join(args, output: Output, wire, link, wanted: str | None) -> str:
     from ...links.service import about
     if output.json_mode or args.non_interactive or not sys.stdin.isatty():
         raise ConnectorError("APPROVAL_REQUIRED", "connect", "A person must compare a code the first time.",
@@ -108,7 +110,7 @@ async def _join(args, output: Output, wire, link) -> str:
         output.line("Now choose Allow in Nexus.")
 
     try:
-        return await ask_to_join(wire, certificate=link.certificate, token=link.token, about=about(link.wanted), show=show)
+        return await ask_to_join(wire, certificate=link.certificate, token=link.token, about=about(wanted), show=show)
     except Refused as refused:
         raise ConnectorError("OPERATION_CONFLICT" if refused.reason == NAME_TAKEN else "APPROVAL_REQUIRED", "connect",
                              refused.message, action="Choose another one with --name." if refused.reason == NAME_TAKEN else None) from refused
