@@ -1,5 +1,6 @@
 """Read-only connection overview and bounded daemon log inspection."""
 import asyncio
+import os
 from datetime import datetime, timezone
 
 from ...daemon import manager
@@ -41,6 +42,30 @@ def _stamp(value):
     return datetime.fromtimestamp(value, timezone.utc).isoformat() if value else None
 
 
+def _links(root, live):
+    """The connections of ``connect ADDRESS``, also while the daemon is stopped."""
+    if os.name != 'posix':
+        return []
+    from ...links.store import LinkStore
+    known = {link['id']: link for link in live.get('links', [])}
+    return [dict(known.get(link.link_id) or dict(id=link.link_id, nexus=link.address, name=link.name,
+                 state='stopped' if link.allowed else 'removed', problem=None, attention_required=False, terminals=0))
+            for link in LinkStore(root).all()]
+
+
+def render_links(links, output):
+    states = {'connected': 'Connected', 'connecting': 'Connecting', 'waiting': 'Trying again', 'stopped': 'Daemon stopped',
+              'removed': 'Removed in Nexus'}
+    output.heading('Nexus that use this computer')
+    output.table(['Nexus', 'This computer is', 'Status', 'Terminals'],
+                 [[link['nexus'], link['name'] or '-', states[link['state']], str(link['terminals'])] for link in links])
+    for link in links:
+        if link['state'] == 'removed':
+            output.line(f"  - {link['nexus']}: to use it again, run: okto-nexus-connector connect {link['nexus']}")
+        elif link['problem']:
+            output.line(f"  - {link['nexus']}: {link['problem']}" + (' It keeps trying.' if link['state'] == 'waiting' else ''))
+
+
 def render_status(result, output):
     names = {'codex_app_server': 'Codex', 'claude_stream': 'Claude Code', 'pi_rpc': 'Pi'}
     output.heading('Connector status')
@@ -51,6 +76,11 @@ def render_status(result, output):
         output.line(f"Next: {daemon['next_action']}")
     if daemon.get('ipc_error'):
         output.line(f"IPC error: {daemon['ipc_error']}")
+    if result.get('links'):
+        render_links(result['links'], output)
+        if not result['servers'] and not result['agents']:
+            output.line('\nDetails: status --json | Troubleshooting: logs --errors')
+            return
     output.heading('Servers')
     if result['servers']:
         output.table(['Server', 'Status', 'Error'],
@@ -208,7 +238,7 @@ async def run_status(args, output, root):
                       for b in bindings],
             pending_requests=pending,
             action=action))
-    result = dict(daemon={**current.to_json(), 'ipc_error': ipc_error},
+    result = dict(daemon={**current.to_json(), 'ipc_error': ipc_error}, links=_links(root, live),
                   servers=servers, agents=agents, connections=connections,
                   logs=str(root / 'logs' / 'daemon.log'))
     if not output.json_mode and not output.verbose:
@@ -222,6 +252,8 @@ async def run_status(args, output, root):
             output.line(f'Next: {current.next_action}')
         if ipc_error:
             output.line(f'IPC error: {ipc_error}')
+        if result['links']:
+            render_links(result['links'], output)
         for server in servers:
             output.line('')
             output.line(redact_text(f"Server: {server['server']} | {server['state']}"))
