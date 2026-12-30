@@ -14,7 +14,7 @@ from ..prompts import confirm
 
 OWNED = ('state.json', 'state.json.lock', 'state.lock', 'vault', 'runtime', 'logs',
          'executor-journal.db', 'executor-journal.db-wal', 'executor-journal.db-shm',
-         'owned-slots.db', 'owned-slots.db-wal', 'owned-slots.db-shm', '.user-private')
+         'owned-slots.db', 'owned-slots.db-wal', 'owned-slots.db-shm', 'links.json', 'links.lock', 'links.part', 'machines', '.user-private')
 
 
 def targets(root):

@@ -21,7 +21,8 @@ positional arguments:
     reach               test Server reachability and report supported versions
                         (no credentials required)
     configure           interactive connection wizard (JSON optional)
-    connect             guided first-use flow
+    connect             let a Nexus on another computer use the coding agents
+                        of this one
     identity            imported identity management
     executor            R4 executor registration
     discover            local harness inventory (redacted)
@@ -29,8 +30,7 @@ positional arguments:
     runtime             managed runtime operations
     daemon              local daemon lifecycle
     service             OS autostart management
-    reconnect           gracefully restart the daemon to reconnect all
-                        configured connections
+    reconnect           connect again now; open terminals continue
     status              show live server and agent connection health
     logs                inspect persistent daemon logs
     doctor              layered diagnostics
@@ -197,7 +197,7 @@ options:
 ## okto-nexus-connector connect
 
 ```text
-usage: okto-nexus-connector connect [-h] [--server SERVER]
+usage: okto-nexus-connector connect [-h] [--name NAME] [--server SERVER]
                                     [--identity IDENTITY] [--agent AGENT]
                                     [--alias ALIAS]
                                     [--binding-alias BINDING_ALIAS]
@@ -216,11 +216,20 @@ usage: okto-nexus-connector connect [-h] [--server SERVER]
                                     [--review-current] [--customize]
                                     [--operator-identity OPERATOR_IDENTITY]
                                     [--operator-proof-ref OPERATOR_PROOF_REF]
+                                    [-i | --no-interactive]
+                                    [--operator-profile OPERATOR_PROFILE]
                                     [--start-at-login | --no-start-at-login]
                                     [--json] [--verbose]
+                                    [ADDRESS[:PORT]]
+
+positional arguments:
+  ADDRESS[:PORT]        what Nexus shows under Connect a computer; without it,
+                        the advanced flow with an agent key starts
 
 options:
   -h, --help            show this help message and exit
+  --name NAME           how Nexus calls this computer (default: Nexus chooses
+                        one)
   --server SERVER       Nexus Server base URL; reused from a saved project or
                         identity
   --identity IDENTITY   reuse this imported local identity without entering
@@ -262,6 +271,11 @@ options:
                         imported operator identity for Nexus configuration
   --operator-proof-ref OPERATOR_PROOF_REF
                         operator approval reference from Nexus
+  -i, --interactive     open an available native session after connection
+  --no-interactive      skip the terminal after setup
+  --operator-profile OPERATOR_PROFILE
+                        saved Nexus human operator login for opening the
+                        terminal
   --start-at-login      include this Connector user logon task in the
                         connection review
   --no-start-at-login   keep the current service mode; existing tasks are

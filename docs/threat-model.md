@@ -20,6 +20,33 @@ Nexus Server ─(R4 HTTPS / ticketed WSS)─ daemon ─(Core native protocols)�
 | CLI → daemon | Loopback/unix IPC with 256-bit token in a user-only file; unauthenticated peers are refused before any dispatch (TC-08) | Same-account local attackers are inside the domain |
 | Journal/state at rest | User-only permissions; secrets only as references; redaction on every IPC/log/export surface | Disk compromise of the account equals domain compromise |
 
+## A Nexus that uses this computer (`connect ADDRESS`)
+
+```text
+Nexus, port 8210 ─(TLS 1.3, pinned certificate, WebSocket)─ daemon ─ terminals and answers of the harnesses
+                                                             └─(loopback HTTP, key per process)─ harness MCP client
+```
+
+The purpose of this connection is to give that Nexus the power of a terminal of this account.
+It can open a harness in any folder that the account can read, list folder names and sessions,
+and write the files that a person attached to a message. A Nexus that somebody else controls is therefore
+a compromise of this account. The controls are about who gets that power:
+
+- **First contact** — nothing is trusted before a person compared one code on both screens. The code covers
+  the certificate of Nexus, the credential of this computer and one random number of each side. The computer
+  commits to its number before it sees the one of Nexus, so each try of somebody in the middle succeeds once in
+  about a billion, and Nexus stops the wait after 30 tries. Both sides ask the person: Nexus before it accepts the
+  computer, and this command before it trusts Nexus. Until then, the command shows nothing that came from the other
+  side, except a name that is valid.
+- **Later contacts** — the daemon accepts only the pinned certificate, whatever the address, and sends its
+  credential only after that check. Nexus keeps a digest of the credential. A person can remove each computer alone.
+- **Local files** — `links.json` holds the credential and the environment of the harnesses, with access for the
+  account only. Passwords of proxy addresses are not saved there. Another process of the same account can read it,
+  as it can read the login of each harness.
+- **Tools** — a harness gets a loopback address and a key that ends with its process, not the credential of the
+  computer. Nexus runs each call as the agent of that process and refuses an agent of another computer.
+- **No inbound port** — the daemon only opens connections. The gateway of the tools listens on the loopback address.
+
 ## Threats considered
 
 - **Credential scavenging** — no scanning of files/keychains; import is

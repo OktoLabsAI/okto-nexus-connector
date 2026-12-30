@@ -94,7 +94,10 @@ def build_parser() -> argparse.ArgumentParser:
     configure.add_argument('--operator-identity', help='imported operator identity to apply Nexus policies after binding approval')
     configure.add_argument('--operator-proof-ref', help='operator approval reference from the binding proposal')
 
-    connect = sub.add_parser("connect", help="guided first-use flow")
+    connect = sub.add_parser("connect", help="let a Nexus on another computer use the coding agents of this one")
+    connect.add_argument("address", nargs="?", metavar="ADDRESS[:PORT]",
+                         help="what Nexus shows under Connect a computer; without it, the advanced flow with an agent key starts")
+    connect.add_argument("--name", help="how Nexus calls this computer (default: Nexus chooses one)")
     connect.add_argument("--server", help="Nexus Server base URL; reused from a saved project or identity")
     connect.add_argument("--identity", help="reuse this imported local identity without entering its key again")
     connect.add_argument("--agent", default=None,
@@ -330,7 +333,7 @@ def build_parser() -> argparse.ArgumentParser:
     upgrade_apply.add_argument('--plan-file', type=Path, required=True)
     upgrade_apply.add_argument('--expected-revision', required=True)
 
-    sub.add_parser('reconnect', help='gracefully restart the daemon to reconnect all configured connections')
+    sub.add_parser('reconnect', help='connect again now; open terminals continue')
     status = sub.add_parser('status', help='show live server and agent connection health')
     status.add_argument('--agent', help='show one agent by canonical agent id')
     logs = sub.add_parser('logs', help='inspect persistent daemon logs')

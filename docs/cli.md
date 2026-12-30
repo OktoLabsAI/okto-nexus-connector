@@ -5,7 +5,8 @@
 | Task | Command | Effect |
 |---|---|---|
 | Check address/version | `reach --server URL` | Public HTTP probe, no key required |
-| First guided connection | `connect --server URL --agent AGENT` | Imports key and guides remote runtime setup |
+| Lend the harnesses of this computer to a Nexus | `connect ADDRESS` | One code to compare; agents then work here |
+| First guided connection with an agent key | `connect --server URL --agent AGENT` | Imports key and guides remote runtime setup |
 | Return to a configured project | `connect` | Validates the saved identity/binding and reuses the original request |
 | Configure with an imported identity or JSON | `configure --identity ALIAS` | Interactive wizard on this computer by default |
 | See actual connection progress | `status` | Queries server and daemon |
@@ -15,6 +16,25 @@
 | Start over locally | `clean` | Confirmed local reset; server records remain |
 
 See the [complete syntax reference](cli-reference.md) for every flag, including advanced and legacy commands.
+
+## Connect this computer to a Nexus
+
+```sh
+okto-nexus-connector connect 192.168.0.146:8210 --name studio
+```
+
+Nexus shows this command under **Agents → Connect a computer**, and it accepts a new computer for ten minutes. Both sides show the same code. Answer `y` here only when it is the same in Nexus, and then select **Allow** there. The daemon starts, and the command offers to start it at login (`--no-start-at-login` answers no).
+
+- `--name` has up to 40 letters, numbers, dots, hyphens or underscores. Nexus refuses a name that another computer has. Without it, Nexus chooses one, and the computer keeps it. Run the command again with another name to change it.
+- Run the command again after the address of Nexus changed. The computer keeps its identity and its agents.
+- `status` shows each Nexus, the name of this computer there, the state, the open terminals and the cause of a problem. `logs --errors` has the history.
+- The connection tries again after 0.5 seconds, then after 2, 4, 8, 16 and 30 seconds, and continues every 30 seconds. `reconnect` tries now and keeps the terminals open.
+- The terminals and the answers belong to the daemon and not to the connection. They continue while Nexus is away. An answer stays here until Nexus has it. `daemon stop`, `daemon restart` and a restart of the computer close the terminals; the conversations stay in the harnesses.
+- The harnesses get the environment of the shell in which you ran `connect`, for example its `PATH`. Run it again from a new shell after you changed that.
+- The tools of Nexus reach the harness through a port of the loopback address, with one key for each process.
+- After somebody removes this computer in Nexus, the connection ends, its terminals close and `status` says so. `clean` deletes the local identity too.
+
+Windows has no terminals of this kind. Use the connection with an agent key there.
 
 ## Names, keys and IDs
 
@@ -183,8 +203,9 @@ The interactive default is No. See [cleanup scope and recovery cautions](runbook
 
 ## Reconnect all connections
 
-Run `okto-nexus-connector reconnect` to drain and restart the daemon for the selected
-state directory. Configurations and credentials are preserved. It waits for admitted
+The connections of `connect ADDRESS` try again at once, and their terminals stay open. For the connections
+with an agent key, `okto-nexus-connector reconnect` drains and restarts the daemon for the selected
+state directory. It does not do that while Nexus has a terminal open here, and says so. Configurations and credentials are preserved. It waits for admitted
 work and does not request force or interrupt active work when the wait expires.
 If drain remains pending after 30 seconds, no second daemon is started. Inspect
 `daemon status` and use the [explicit force decision](service-lifecycle.md#drain-and-an-explicit-force-decision)

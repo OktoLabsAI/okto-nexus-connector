@@ -59,7 +59,8 @@ async def test_queued_turn_is_refused_before_native_send_and_sibling_remains_ava
         await daemon.connection.emit(operation(sibling, 'turn.submit', {'text': 'Still available'}, operation_id='healthy-turn'))
         assert (await matching(published, daemon.owner, 'healthy-turn'))['stage'] == 'SUBMITTED'
         assert len(sibling_peer.sent) == 1 and daemon.ready and daemon.owner.failure is None
-        await asyncio.wait_for(asyncio.shield(session.renewal), 8)
+        # The release tries again every two seconds until its receipts are saved.
+        await asyncio.wait_for(asyncio.shield(session.renewal), 30)
         assert session.contained and session.release_accepted
         assert len(release_reports) == 1 and release_reports[0]['receipt_count'] == 2
         row = daemon.owner.publications.lookup(frame['server_id'], frame['executor_id'], ['queued'])['queued']
