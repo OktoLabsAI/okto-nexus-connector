@@ -5,7 +5,8 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "okto-nexus-connector"
 version = "0.0.19"
-description = "Remote harness connector application for Okto Nexus (CLI, daemon, outbound WSS control)"
+description = "Let Okto Nexus run AI agents on your other computers, with the harnesses that you have there: Claude Code, Codex, Antigravity and Pi."
+keywords = ["ai-agents", "coding-agents", "claude-code", "codex", "antigravity", "pi", "okto-nexus"]
 readme = "README.md"
 requires-python = ">=3.11"
 authors = [{name = "Okto Labs"}]
@@ -17,6 +18,12 @@ dependencies = [
     "httpx>=0.27,<1",
     "pywin32; sys_platform == 'win32'",
 ]
+
+[project.urls]
+Homepage = "https://oktolabs.ai/platform/nexus/"
+Documentation = "https://oktolabs.ai/platform/nexus/docs/computers"
+Repository = "https://github.com/OktoLabsAI/okto-nexus-connector"
+Issues = "https://github.com/OktoLabsAI/okto-nexus-connector/issues"
 
 [project.optional-dependencies]
 keyring = ["keyring>=25,<26"]

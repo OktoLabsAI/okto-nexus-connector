@@ -1,97 +1,106 @@
 # Okto Nexus Connector
 
-Let a Nexus on another computer use the harnesses of this one: Claude Code, Codex, Antigravity and Pi. The CLI makes the connection; the daemon keeps it and runs the harnesses through Core.
+**Let your AI agents work on your other computers.**
 
-## Install
+[Okto Nexus](https://oktolabs.ai/platform/nexus/) runs a team of AI agents on your computer. The
+Connector lends it the harnesses of another one: Claude Code, Codex, Antigravity and Pi. You see their
+terminals, folders, sessions and models in the same Nexus pages. Each harness uses the account that you
+have on that computer. Nothing is copied.
 
-Python 3.11 or newer is required. This checkout is `0.0.19` and requires `okto-nexus-connector-core==0.0.20`.
+[Documentation](https://oktolabs.ai/platform/nexus/docs/computers) ·
+[Commands](https://github.com/OktoLabsAI/okto-nexus-connector/blob/main/docs/cli.md) ·
+[Troubleshooting](https://github.com/OktoLabsAI/okto-nexus-connector/blob/main/docs/runbook.md) ·
+[Okto Nexus](https://github.com/OktoLabsAI/okto-nexus)
 
-Install the published release with `uv tool install okto-nexus-connector` or `python -m pip install okto-nexus-connector`.
+## Connect a computer
 
-From a checkout, using the included Core wheel:
+The other computer needs macOS or Linux, Python 3.11 or newer, and harnesses that are installed and
+signed in.
+
+1. In Nexus, select **Agents → Connect a computer**. It shows a command with its address.
+2. On the other computer, install the Connector and run that command:
+
+   ```sh
+   uv tool install okto-nexus-connector
+   okto-nexus-connector connect 192.168.0.146:8210 --name studio
+   ```
+
+3. Both screens show the same code. Answer `y` in the terminal and select **Allow** in Nexus.
+4. When you create or edit an agent, choose this computer.
+
+Without `--name`, Nexus chooses a name. `pipx install okto-nexus-connector` works too.
+
+## Every day
+
+There is nothing to do. The Connector runs in the background, and at login if you accept that. After a
+network failure it connects again by itself and never stops trying. The terminals and the answers
+continue while the connection is away, also when Nexus restarts.
+
+| Command | Use it to |
+|---|---|
+| `okto-nexus-connector status` | See the connection, the open terminals and the cause of a problem |
+| `okto-nexus-connector reconnect` | Try now. Terminals stay open |
+| `okto-nexus-connector logs --errors` | Read what went wrong |
+| `okto-nexus-connector daemon stop` | Stop it. This closes the terminals here |
+| `okto-nexus-connector clean` | Delete the identity and the settings of this computer |
+
+## Update
+
+Update Nexus and the Connector together:
 
 ```sh
-python -m pip install --find-links vendor/wheels ".[keyring]"
-okto-nexus-connector --version
-okto-nexus-connector doctor
+uv tool upgrade okto-nexus-connector
+okto-nexus-connector daemon restart
 ```
 
-For supplied release wheels, install the exact Core wheel and Connector wheel with pip. After an upgrade, stop and start the daemon so it loads the new code.
+The restart closes the terminals on this computer. The conversations stay in the harnesses.
 
-Windows, Linux and macOS have platform-specific execution backends. Native execution still requires a successful containment preflight and a qualified harness installation. Discovery alone does not prove runtime readiness.
+## Security
 
-## Connect this computer to a Nexus
+- The connection is encrypted (TLS 1.3). The code that you compare covers the certificate of Nexus, so
+  the Connector trusts only that Nexus. Each computer has its own credential.
+- The Connector connects outward. This computer opens no port to the network.
+- **Somebody who controls that Nexus can run programs here, with your account.** Connect only to a Nexus
+  that you trust.
+- To end it, remove the computer in Nexus, or run `okto-nexus-connector clean` here.
 
-This is the usual way, for macOS and Linux with Nexus 0.5.0 or newer. Install and sign in to your harnesses first.
+More in the [threat model](https://github.com/OktoLabsAI/okto-nexus-connector/blob/main/docs/threat-model.md).
 
-1. In Nexus, open **Agents** and select **Connect a computer**. It shows this command with its address:
+## Windows, and agents with limits
 
-```sh
-okto-nexus-connector connect 192.168.0.146:8210 --name studio
-```
-
-2. Compare the code of both screens, answer `y` here and select **Allow** in Nexus.
-3. In Nexus, choose this computer when you create an agent. Its folders, sessions, models and terminals appear there.
-
-Without `--name`, Nexus chooses a name. The connection comes back by itself and never stops trying. Use `status` to see it, `reconnect` to try now, and run the same command again for another name or address. More in the [CLI guide](docs/cli.md#connect-this-computer-to-a-nexus).
-
-## Connect one agent with its key
-
-Use this way on Windows, or when an agent needs time limits and approvals for its work.
-
-1. In Nexus, create/select the agent, obtain its canonical agent key and select **Remote** execution.
-2. On the computer that will run the harness, install the harness and complete its provider login.
-3. Check the server address, then run the wizard:
+A Windows computer has no terminals of this kind. It can run tasks for one agent, with the key of that
+agent, a time limit and approvals. This also works on macOS and Linux:
 
 ```sh
-okto-nexus-connector reach --server http://192.168.0.146:8202
 okto-nexus-connector connect --server http://192.168.0.146:8202 --agent claude-coder
 ```
 
-Replace the address and agent name with your values. `--agent` is a name/hint, not a credential. The CLI requests the canonical agent key through hidden input. On another computer, `127.0.0.1` means that other computer, not the Nexus server.
-
-4. Review the current project and recommended installation. Choose an installation only when several match, and select the Nexus workspace when necessary. Defaults preserve harness settings and request 60 minutes/20 actions with Nexus tool approval. Use `--customize` to edit preferences. On Windows, optionally choose startup at user login in the same review, then confirm submission. Version/protocol checks and host registration start after confirmation; keeping the current service mode preserves on-demand use.
-5. Give the printed approval ID to the operator. On their authenticated client, they can run `okto-nexus operator approval APPROVAL_ID --profile NAME --decision approve`. The CLI can exit while the daemon completes setup asynchronously. See [terminal approval](docs/connection-configuration.md#operator-decision-from-another-terminal).
-6. Check the connection, then send a message through Nexus Meta-harness:
-
-```sh
-okto-nexus-connector status
-okto-nexus-connector logs --errors
-```
-
-`CONNECTED` confirms the connection. A running daemon, an approved request, or a successful `reach` alone does not confirm that the harness can execute a turn.
-
-On later visits, run `okto-nexus-connector connect` in the same project. It reuses
-the saved Server, identity, key and request, checks current binding approval, and
-starts/reuses the daemon without repeating setup. Use `--identity ALIAS` or
-`--request-id ID` to select explicitly. Revoked or changed scope requires resolution;
-reconnect does not renew execution grants.
+The command asks for the key of the agent, shows what it will do, and waits for the approval in Nexus.
+Follow the [connection guide](https://github.com/OktoLabsAI/okto-nexus-connector/blob/main/docs/connection-configuration.md).
 
 ## Documentation
 
-- [CLI usage guide](docs/cli.md): identities, daily operations, automation, proxy and cleanup.
-- [Complete command reference](docs/cli-reference.md): every command, argument and required flag.
-- [Connection wizard and JSON](docs/connection-configuration.md): execution location, imports and resuming setup.
-- [Harness parameters](docs/harness-configuration.md): model, reasoning and native settings.
-- [Troubleshooting runbook](docs/runbook.md): status meanings, failures and recovery.
-- [Architecture](docs/architecture.md) and [threat model](docs/threat-model.md): internal design.
-
-User-facing guides describe the current source tree. Documents under `plans/`, `FIX_UPDATE_PLAN/` and the original implementation plan are historical design/evidence, not current CLI instructions. Features in a checkout may require installing that checkout before use.
+- [CLI guide](https://github.com/OktoLabsAI/okto-nexus-connector/blob/main/docs/cli.md): the tasks, step by step
+- [Command reference](https://github.com/OktoLabsAI/okto-nexus-connector/blob/main/docs/cli-reference.md): every command and flag
+- [Connection guide](https://github.com/OktoLabsAI/okto-nexus-connector/blob/main/docs/connection-configuration.md) and [harness settings](https://github.com/OktoLabsAI/okto-nexus-connector/blob/main/docs/harness-configuration.md), for the connection with an agent key
+- [MCP inheritance](https://github.com/OktoLabsAI/okto-nexus-connector/blob/main/docs/mcp-inheritance.md): which MCP servers a harness gets
+- [Background service](https://github.com/OktoLabsAI/okto-nexus-connector/blob/main/docs/service-lifecycle.md) and [troubleshooting](https://github.com/OktoLabsAI/okto-nexus-connector/blob/main/docs/runbook.md)
+- [Architecture](https://github.com/OktoLabsAI/okto-nexus-connector/blob/main/docs/architecture.md) and [threat model](https://github.com/OktoLabsAI/okto-nexus-connector/blob/main/docs/threat-model.md)
 
 ## Development
 
 ```sh
-python -m pip install --find-links vendor/wheels ".[test]"
+git clone https://github.com/OktoLabsAI/okto-nexus-connector.git
+cd okto-nexus-connector
+python -m pip install --find-links vendor/wheels -e ".[test]"
 python -m pytest -q
-python tools/generate_cli_reference.py
-python -m build
 ```
+
+`vendor/wheels` has the exact [Core](https://github.com/OktoLabsAI/okto-nexus-connector-core) that this
+version needs. After a change of a command, run `python tools/generate_cli_reference.py`. See
+[CONTRIBUTING.md](https://github.com/OktoLabsAI/okto-nexus-connector/blob/main/CONTRIBUTING.md). Documents under `plans/` and `FIX_UPDATE_PLAN/` are history.
 
 ## License
 
-Elastic License 2.0 with the Okto Labs SaaS/Branding Addendum. [LICENSE](LICENSE) is authoritative and matches the Nexus license. See [CONTRIBUTING.md](CONTRIBUTING.md) for branch and review rules.
-
-## Global harness MCPs
-
-See [MCP inheritance](docs/mcp-inheritance.md) for host-local MCP configuration,
-agent/global policy inheritance and version requirements.
+Copyright 2026 Okto Labs. Elastic License 2.0 with an addendum about hosted services, competing services
+and branding, the same as Okto Nexus. The [LICENSE](https://github.com/OktoLabsAI/okto-nexus-connector/blob/main/LICENSE) is what counts.
