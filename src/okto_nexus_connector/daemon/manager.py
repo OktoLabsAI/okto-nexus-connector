@@ -232,7 +232,10 @@ async def run_foreground(root: Path, *, acquired_lock=None, supervisor='foregrou
         write_document(root / 'service-run.json', run_marker)
         from .logging_setup import configure_logging
         configure_logging(root)
+        from nexus_connector_core.open_files import allow_many_open_files
+
         from .app import DaemonApp
+        allow_many_open_files()  # Every session needs several of them.
         app = DaemonApp(root, acquired_lock=owner, supervisor=supervisor)
         loop = asyncio.get_running_loop()
         stop_requested = asyncio.Event()
