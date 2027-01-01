@@ -125,6 +125,52 @@ async def test_automatic_lane_and_default_launch_publish_one_receipt(lifecycle, 
 
 
 @pytest.mark.parametrize("selection", [True], indirect=True)
+async def test_work_that_follows_the_attach_reply_at_once_is_executed(lifecycle):
+    owner, _, _, frame, native, attached, published, _ = lifecycle
+    await owner.sync()
+    # The same agent is attached again while the execution owner is running.
+    owner.lanes.clear()
+    attached.clear()
+    attach = owner.connection.attach_binding
+    async def attach_with_work(**kwargs):
+        await attach(**kwargs)
+        await owner.connection.emit(frame)
+        await asyncio.sleep(.1)
+    owner.connection.attach_binding = attach_with_work
+    await owner.sync()
+    receipt = await observed(published, owner.owner)
+    assert receipt["operation_id"] == frame["operation_id"]
+    assert len(native.opened) == 1 and owner.owner.failure is None
+
+
+@pytest.mark.parametrize("selection", [True], indirect=True)
+@pytest.mark.parametrize("code", ["OUTCOME_UNKNOWN", "EXECUTOR_OFFLINE", "AGENT_AUTH_REQUIRED"])
+async def test_lost_ticket_reply_for_a_new_agent_keeps_the_other_agents_connected(lifecycle, monkeypatch, code):
+    owner, http, _, _, _, attached, _, _ = lifecycle
+    await owner.sync()
+    known = owner._bindings()
+    (binding_id, (binding, identity)), = known.items()
+    monkeypatch.setattr(owner, "_bindings",
+        lambda: {**known, "second": (replace(binding, binding_id="second"), identity)})
+    issue, requests = http.request_r4_binding_ticket, []
+    async def lost_once(key, **kwargs):
+        requests.append(kwargs["client_intent_id"])
+        if len(requests) == 1:
+            raise ConnectorError(code, "http")
+        return replace(await issue(key, **{**kwargs, "binding_id": binding_id}), binding_id="second")
+    monkeypatch.setattr(http, "request_r4_binding_ticket", lost_once)
+    if code == "AGENT_AUTH_REQUIRED":
+        with pytest.raises(ConnectorError, match=code):
+            await owner.sync()
+        return
+    await owner.sync()
+    assert set(owner.lanes) == {binding_id} and owner.ready
+    await owner.sync()
+    assert set(owner.lanes) == {binding_id, "second"} and len(attached) == 2
+    assert len(requests) == 2 and len(set(requests)) == 1
+
+
+@pytest.mark.parametrize("selection", [True], indirect=True)
 @pytest.mark.parametrize(("fault", "revoke", "failure", "attempt_count"), [
     ("OUTCOME_UNKNOWN", False, None, 2),
     ("EXECUTOR_OFFLINE", False, None, 2),

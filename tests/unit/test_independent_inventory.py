@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from okto_nexus_connector.daemon import r4_inventory
 from okto_nexus_connector.errors import ConnectorError
 from tests.unit.test_r4_daemon_control import control, eventually, dispose
 from tests.unit.inventory_fixture import accepted_batch
@@ -44,8 +45,9 @@ async def test_publication_checks_current_renewal_after_storage_work(control, mo
         await host.shutdown_all()
 
 
-async def test_held_pi_allows_partial_inventory_and_repeated_connection_renewal(control):
+async def test_held_pi_allows_partial_inventory_and_repeated_connection_renewal(control, monkeypatch):
     owner, peer, _, host, _ = control
+    monkeypatch.setattr(r4_inventory, 'ANSWER_SECONDS', .1)
     entered, release = asyncio.Event(), asyncio.Event()
     instant = [100.0]
     owner.clock = owner.registration.clock = lambda: instant[0]
@@ -106,7 +108,6 @@ async def test_held_pi_allows_partial_inventory_and_repeated_connection_renewal(
 
 
 async def test_failed_default_discovery_retries_only_its_adapter(control, monkeypatch):
-    from okto_nexus_connector.daemon import r4_inventory
     owner, peer, _, host, _ = control
     calls = {}
     retry_release = asyncio.Event()
@@ -138,6 +139,94 @@ async def test_failed_default_discovery_retries_only_its_adapter(control, monkey
         assert 'synthetic private path' not in str(peer.publications)
     finally:
         retry_release.set()
+        await dispose(owner, host)
+
+
+@pytest.mark.parametrize('answer', ['accepted', 'refused', 'late'])
+async def test_opening_waits_for_the_reply_to_the_publication_that_admitted_it(control, monkeypatch, answer):
+    # The Server admits work when it stores the inventory. The reply is still on its way.
+    owner, peer, _, host, _ = control
+    peer.barrier = asyncio.Event(), asyncio.Event()
+    if answer == 'late':
+        monkeypatch.setattr(r4_inventory, 'ANSWER_SECONDS', .1)
+    original = peer.publish_inventory
+    async def publish(*args, **kwargs):
+        accepted = await original(*args, **kwargs)
+        if answer == 'refused':
+            raise ConnectorError('CONFLICT', 'http')
+        return accepted
+    monkeypatch.setattr(peer, 'publish_inventory', publish)
+    owner.start()
+    try:
+        await asyncio.wait_for(peer.barrier[0].wait(), 15)
+        inventory = owner.inventory_owner
+        opening = asyncio.create_task(inventory.require_batch('codex_app_server'))
+        if answer == 'late':
+            with pytest.raises(ConnectorError, match='INVENTORY_NOT_FRESH'):
+                await opening
+            return
+        await asyncio.sleep(.05)
+        assert not opening.done() and inventory.published_batch is None
+        peer.barrier[1].set()
+        if answer == 'refused':
+            with pytest.raises(ConnectorError, match='CONFLICT'):
+                await opening
+            assert inventory.published_batch is None
+        else:
+            assert (await opening).coverage()['codex_app_server']['state'] == 'ABSENT'
+    finally:
+        peer.barrier[1].set()
+        await dispose(owner, host)
+
+
+async def test_first_opening_after_a_reconnect_waits_until_its_harness_was_observed(control):
+    owner, peer, _, host, _ = control
+    release = asyncio.Event()
+    async def discover(*, adapter_ids, cancel_requested):
+        if adapter_ids == ('codex_app_server',):
+            await release.wait()
+        return []
+    owner.discover = discover
+    owner.start()
+    try:
+        await eventually(lambda: owner.inventory_owner is not None and owner.inventory_owner.published_batch is not None)
+        inventory = owner.inventory_owner
+        assert inventory.published_batch.coverage()['codex_app_server']['state'] == 'PENDING'
+        opening = asyncio.create_task(inventory.require_batch('codex_app_server'))
+        await asyncio.sleep(.05)
+        assert not opening.done()
+        release.set()
+        assert (await asyncio.wait_for(opening, 5)).coverage()['codex_app_server']['state'] == 'ABSENT'
+    finally:
+        release.set()
+        await dispose(owner, host)
+
+
+@pytest.mark.parametrize('code', ['OUTCOME_UNKNOWN', 'EXECUTOR_OFFLINE'])
+async def test_lost_publication_reply_keeps_the_link_and_publishes_again(control, monkeypatch, code):
+    owner, peer, _, host, _ = control
+    original, lost = peer.publish_inventory, []
+    async def publish(*args, **kwargs):
+        accepted = await original(*args, **kwargs)
+        if len(peer.publications) == 2:
+            lost.append(accepted)
+            raise ConnectorError(code, 'http')
+        return accepted
+    monkeypatch.setattr(peer, 'publish_inventory', publish)
+    owner.start()
+    try:
+        await eventually(lambda: owner.inventory_owner is not None and owner.inventory_owner.published_batch is not None)
+        connection, inventory = owner.connection, owner.inventory_owner
+        inventory.observer.request_refresh()
+        await eventually(lambda: bool(lost))
+        seen = len(peer.publications)
+        await eventually(lambda: len(peer.publications) > seen and not inventory._publishing)
+        assert await inventory.require_batch('codex_app_server') is inventory.published_batch
+        assert owner.connection is connection and connection.online and peer.calls == 1
+        assert inventory.failure is None
+        sequences = [row['publication_sequence'] for row in peer.publications]
+        assert sequences == sorted(set(sequences))
+    finally:
         await dispose(owner, host)
 
 

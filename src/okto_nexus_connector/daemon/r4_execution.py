@@ -13,6 +13,7 @@ from ..services.r4_execution import R4ExecutionOwner
 from ..services.r4_tickets import acquire_ticket
 from ..services.r4_publications import current_publication_authority
 from ..services.session_capabilities import SessionCapabilityOwner, ApprovedToolLaunchProvider
+from .r4_inventory import reply_lost
 
 
 @dataclass(frozen=True)
@@ -267,8 +268,15 @@ class R4DaemonExecution:
                         raise ConnectorError("CONTROL_DISCONNECTED", "r4_lanes", "The execution connection is closed.")
                     if (await asyncio.to_thread(self._bindings)).get(binding_id) != (binding, identity):
                         raise ConnectorError("STALE_GENERATION", "r4_lanes", "The approved identity changed.")
-                ticket, deadline = await acquire_ticket(self.store, self.vault, self.http,
-                    binding, identity, require_current=current, clock=self.clock)
+                try:
+                    ticket, deadline = await acquire_ticket(self.store, self.vault, self.http,
+                        binding, identity, require_current=current, clock=self.clock)
+                except ConnectorError as error:
+                    if not reply_lost(error) or not self.lanes:
+                        raise
+                    # The same request goes out again with the next poll. The
+                    # other agents keep their connection.
+                    continue
             if (ticket.executor_id != binding.executor_id or ticket.agent_id != binding.agent_id
                     or ticket.credential_epoch != identity.credential_epoch
                     or ticket.authorization_revision != binding.authorization_revision
@@ -277,11 +285,16 @@ class R4DaemonExecution:
                 raise ConnectorError("STALE_GENERATION", "r4_lanes", "The returned lane authority is stale.")
             lane_scope = dict(binding_id=binding_id,agent_id=binding.agent_id,credential_epoch=ticket.credential_epoch,
                 authorization_revision=ticket.authorization_revision,configuration_revision=binding.configuration_revision)
-            if not self.connection.is_attached(**lane_scope):
-                await self.connection.attach_binding(ticket=ticket.ticket,**lane_scope)
-            if (await asyncio.to_thread(self._bindings)).get(binding_id) != (binding, identity):
-                raise ConnectorError("STALE_GENERATION", "r4_lanes", "The binding changed during attachment.")
+            # The Server may send work right behind its attach reply.
             self.lanes[binding_id] = _Lane(binding, identity, ticket, deadline)
+            try:
+                if not self.connection.is_attached(**lane_scope):
+                    await self.connection.attach_binding(ticket=ticket.ticket,**lane_scope)
+                if (await asyncio.to_thread(self._bindings)).get(binding_id) != (binding, identity):
+                    raise ConnectorError("STALE_GENERATION", "r4_lanes", "The binding changed during attachment.")
+            except BaseException:
+                self.lanes.pop(binding_id, None)
+                raise
         if self.lanes and self.owner is None:
             self.owner = R4ExecutionOwner(self.connection, self.store, self.host,
                 candidate_provider=self._candidates, launch_provider=self._launch,

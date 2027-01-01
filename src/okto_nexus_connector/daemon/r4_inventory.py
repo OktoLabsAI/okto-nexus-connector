@@ -8,6 +8,13 @@ from nexus_connector_core import HarnessObservationResult, IndependentInventoryO
 from ..services.discovery_configuration import configured_candidates
 from ..errors import ConnectorError
 
+# As long as the HTTP client waits for the reply of a publication.
+ANSWER_SECONDS = 15.0
+
+
+def reply_lost(error):
+    return error.stage == 'http' and error.code in {'OUTCOME_UNKNOWN', 'EXECUTOR_OFFLINE'}
+
 
 class R4InventoryOwner:
     def __init__(self, control, http, snapshot, bootstrap, claim_refresh):
@@ -15,6 +22,8 @@ class R4InventoryOwner:
         self.bootstrap, self.claim_refresh = bootstrap, claim_refresh
         self.published_batch = None
         self.failure = None
+        self._publishing = False
+        self._answered = asyncio.Event()
         self._stop = asyncio.Event()
         self._task = self._close_task = None
         self._delivery = self._frontier = None
@@ -39,13 +48,34 @@ class R4InventoryOwner:
             raise RuntimeError('The inventory producer cannot restart.')
         self._task = asyncio.create_task(self._run(), name='r4-independent-inventory')
 
+    def _accepted(self, adapter_id):
+        batch = self.published_batch
+        return batch, next((r for r in batch.observations if r.adapter_id == adapter_id), None) if batch else None
+
+    def _wake(self):
+        answered, self._answered = self._answered, asyncio.Event()
+        answered.set()
+
+    async def _wait_answer(self, adapter_id):
+        # The Server sends work as soon as it stored a publication, so this
+        # work can arrive before the reply that tells what was accepted.
+        try:
+            async with asyncio.timeout(ANSWER_SECONDS):
+                while self._task is not None and not self._task.done() and not self._stop.is_set():
+                    row = self._accepted(adapter_id)[1]
+                    if not self._publishing and row is not None and row.state != 'PENDING':
+                        return
+                    await self._answered.wait()
+        except TimeoutError:
+            pass
+
     async def require_batch(self, adapter_id):
-        """Read accepted evidence without rediscovery or waiting on siblings."""
+        """Read accepted evidence without rediscovery or waiting for a sibling scan."""
+        await self._wait_answer(adapter_id)
         await self.control._require(self.scope)
         if self.failure is not None:
             raise self.failure
-        batch = self.published_batch
-        row = next((r for r in batch.observations if r.adapter_id == adapter_id), None) if batch else None
+        batch, row = self._accepted(adapter_id)
         elapsed = max(0, int((self.control.clock() - batch.assembled_at_monotonic) * 1000)) if batch else 0
         if (self._stop.is_set() or row is None or row.state not in ('PRESENT', 'ABSENT')
                 or row.observation_age_ms is None or row.observation_age_ms + elapsed >= 120_000):
@@ -57,7 +87,7 @@ class R4InventoryOwner:
         try:
             delivery = await self.claim_refresh()
         except ConnectorError as error:
-            if error.stage != 'http' or error.code not in {'OUTCOME_UNKNOWN', 'EXECUTOR_OFFLINE'}:
+            if not reply_lost(error):
                 raise
             # The same live producer recovers its pending delivery on the
             # next poll. A lost reply does not change the control authority.
@@ -91,10 +121,21 @@ class R4InventoryOwner:
                 if batch.revision > 0 and (self.published_batch is None or
                         batch.revision != self.published_batch.revision or
                         delivery is not None or now >= next_publication):
-                    next_publication = await self.control._publish(self.http, self.bootstrap(),
-                        self.scope, delivery, batch=batch, current_bootstrap=self.bootstrap)
-                    self.published_batch = batch
+                    self._publishing = True
+                    try:
+                        next_publication = await self.control._publish(self.http, self.bootstrap(),
+                            self.scope, delivery, batch=batch, current_bootstrap=self.bootstrap)
+                    except ConnectorError as error:
+                        if not reply_lost(error):
+                            raise
+                        # The Server may have stored it. Publish again, which
+                        # is safe, and keep the link and its sessions.
+                        next_publication = 0.0
+                    else:
+                        self.published_batch, self._publishing = batch, False
+                        self._wake()
                     if delivery is not None:
+                        # The next claim returns a delivery that is still open.
                         self._delivery = self._frontier = None
                 try:
                     await asyncio.wait_for(self.observer.wait_changed(batch.revision), .5)
@@ -104,9 +145,11 @@ class R4InventoryOwner:
             self.failure = error  # The control loop handles authority/transport failure.
         finally:
             self.observer.begin_shutdown()
+            self._wake()
 
     def begin_shutdown(self):
         self._stop.set()
+        self._wake()
         self.observer.begin_shutdown()
 
     async def _close(self):

@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import secrets
+import time
 
 import pytest
 from nexus_connector_core import (
@@ -384,6 +385,78 @@ async def test_failed_native_open_keeps_connection_and_next_session_working(exec
     receipt = await observed(receipts, owner)
     assert receipt['stage'] in ('SUBMITTED', 'SUCCEEDED')
     assert owner.failure is None and not owner.execution_errors
+
+
+async def test_work_can_use_a_place_before_the_receipt_that_freed_it_is_answered(execution):
+    """The Server frees the place when it stores the receipt, one reply earlier."""
+    from nexus_connector_core.models import CoreError
+    owner, connection, factory, receipts, opening = execution
+    owner.max_sessions = 1
+    original, answer = factory.open, asyncio.Event()
+    async def fail(*args, **kwargs):
+        raise CoreError('NATIVE_VERSION_UNQUALIFIED', 'open', retry_safe=True)
+    async def publish(receipt):
+        await receipts.put(receipt)
+        if receipt['stage'] == 'FAILED':
+            await answer.wait()
+    factory.open, owner.publish_receipt = fail, publish
+    await connection.emit(opening)
+    assert (await asyncio.wait_for(receipts.get(), 15))['stage'] == 'FAILED'
+    factory.open = original
+    try:
+        await connection.emit({**opening, 'operation_id': 'second-open', 'session_id': 'second-session'})
+        receipt = await asyncio.wait_for(receipts.get(), 15)
+        assert receipt['operation_id'] == 'second-open' and receipt['stage'] == 'SUBMITTED'
+        assert owner.failure is None and connection.online
+    finally:
+        answer.set()
+
+
+async def test_closed_sessions_do_not_keep_their_place(execution, monkeypatch):
+    from okto_nexus_connector.services import r4_events
+    monkeypatch.setattr(r4_events, 'QUIET_POLLS', 2)
+    owner, connection, factory, receipts, opening = execution
+    owner.max_sessions = owner.events.max_streams = 2
+    for index in range(6):
+        factory.native = Native()
+        frame = {**opening, 'operation_id': f'open-{index}', 'session_id': f'session-{index}'}
+        await connection.emit(frame)
+        assert (await observed(receipts, owner))['stage'] == 'SUBMITTED'
+        await connection.emit(operation(frame, 'runtime.close',
+            {'reason': 'Finished.', 'drain_seconds': 0, 'interrupt_seconds': 1}, operation_id=f'close-{index}'))
+        assert (await observed(receipts, owner))['stage'] == 'SUCCEEDED'
+    assert owner.failure is None and connection.online
+    assert len(owner._sessions) <= 2
+    async with asyncio.timeout(15):
+        while owner.events.tasks:
+            await asyncio.sleep(.01)
+
+
+async def test_follower_that_ends_during_the_close_does_not_come_back_for_ever(execution, monkeypatch):
+    from okto_nexus_connector.services import r4_events
+    monkeypatch.setattr(r4_events, 'QUIET_POLLS', 2)
+    owner, connection, factory, receipts, opening = execution
+    events, register, closing = owner.events, owner.events.store.register, []
+    def slow_register(scope):
+        deadline = time.monotonic() + 15
+        while closing and events.tasks and time.monotonic() < deadline:
+            time.sleep(.005)
+        register(scope)
+    monkeypatch.setattr(events.store, 'register', slow_register)
+    await connection.emit(opening)
+    assert (await observed(receipts, owner))['stage'] == 'SUBMITTED'
+    async with asyncio.timeout(15):
+        while not events.tasks:
+            await asyncio.sleep(.01)
+    closing.append(True)
+    await connection.emit(operation(opening, 'runtime.close',
+        {'reason': 'Finished.', 'drain_seconds': 0, 'interrupt_seconds': 1}, operation_id='close'))
+    assert (await observed(receipts, owner))['stage'] == 'SUCCEEDED'
+    async with asyncio.timeout(15):
+        while owner.pending_count or events.tasks:
+            await asyncio.sleep(.01)
+    await asyncio.sleep(.2)
+    assert not events.tasks and owner.failure is None and connection.online
 
 
 async def test_quota_refusals_are_durable_without_consuming_close_capacity(execution):

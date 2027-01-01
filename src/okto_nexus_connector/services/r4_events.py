@@ -6,6 +6,9 @@ from nexus_connector_core.protocol import canonical_json
 from nexus_connector_core.event_artifacts import externalize_event
 from ..storage.r4_events import R4EventStore, FIELDS
 
+# Polls without an event before the follower of a closed session ends.
+QUIET_POLLS = 20
+
 
 async def event_page(journal, scope, after, publish_artifact=None):
     """Read a finite journal snapshot, never the runtime's continuous follower."""
@@ -47,21 +50,30 @@ class R4EventPublisher:
         self.store=R4EventStore.for_state(store)
         self.max_streams,self.poll_seconds,self.retry_seconds=max_streams,poll_seconds,retry_seconds
         self.tasks={}
+        self._finished=set()
         self.errors={}
         self._stopped=asyncio.Event()
         self._busy = 0
 
-    async def ensure(self, scope):
+    def finish(self, scope):
+        """The session is over: its follower takes no place and ends when it is quiet."""
+        self._finished.add(self.store.key(scope))
+
+    def _full(self):
+        return len(self.tasks.keys()-self._finished)>=self.max_streams
+
+    async def ensure(self, scope, *, over=False):
         if self._stopped.is_set(): return
         scope={k:scope[k] for k in FIELDS}
         key=self.store.key(scope)
-        if key not in self.tasks and len(self.tasks)>=self.max_streams:
+        if key not in self.tasks and not over and self._full():
             raise CoreError("CAPACITY_EXCEEDED","r4_event")
         await asyncio.to_thread(self.store.register,scope)
         if self._stopped.is_set(): return
+        if over: self._finished.add(key)  # Its follower can have ended during the wait.
         task=self.tasks.get(key)
         if task is None or task.done():
-            if key not in self.tasks and len(self.tasks)>=self.max_streams:
+            if key not in self.tasks and not over and self._full():
                 raise CoreError('CAPACITY_EXCEEDED','r4_event')
             self.tasks[key]=asyncio.create_task(self._follow(scope),name="r4-event-publisher")
 
@@ -124,12 +136,18 @@ class R4EventPublisher:
 
     async def _follow(self, scope):
         key=self.store.key(scope)
+        quiet=0
         while not self._stopped.is_set() and self.connection.online:
             delay=self.poll_seconds
             try:
                 more=await self.step(scope)
                 self.errors.pop(key,None)
+                quiet=quiet+1 if key in self._finished and not more else 0
                 if more: continue
+                if key in self._finished and quiet>=QUIET_POLLS:
+                    self._finished.discard(key)
+                    self.tasks.pop(key,None)
+                    return
             except Exception as error:
                 self.errors[key]=getattr(error,"code","JOURNAL_UNAVAILABLE")
                 delay=self.retry_seconds
