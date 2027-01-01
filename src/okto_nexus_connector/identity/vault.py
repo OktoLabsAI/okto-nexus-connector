@@ -122,7 +122,16 @@ class RestrictedFileVault:
                 stream.write(blob)
                 stream.flush()
                 os.fsync(stream.fileno())
-            os.replace(temp, self.path)
+            # Windows refuses this while another program reads the file.
+            deadline = time.monotonic() + 1
+            while True:
+                try:
+                    os.replace(temp, self.path)
+                    break
+                except PermissionError:
+                    if os.name != "nt" or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.01)
             temp = None
         finally:
             if temp is not None:
@@ -170,6 +179,14 @@ class RestrictedFileVault:
         finally:
             os.close(fd)
 
+    def _read(self) -> dict[str, dict[str, object]]:
+        # Windows cannot open the file while a writer replaces it, and cannot
+        # replace it while it is open. So readers wait for writers there.
+        if os.name != "nt" or not self.directory.is_dir():
+            return self._load()
+        with self._locked():
+            return self._load()
+
     def store(self, namespace: str, secret: str) -> str:
         self._require_approval()
         _validate(namespace, secret)
@@ -186,7 +203,7 @@ class RestrictedFileVault:
     def resolve(self, handle: str) -> str:
         self._require_approval()
         namespace = namespace_of(handle)
-        data = self._load()
+        data = self._read()
         entry = data.get(namespace)
         if entry is None:
             raise ConnectorError("AGENT_AUTH_REQUIRED", "vault",
@@ -214,11 +231,11 @@ class RestrictedFileVault:
             self._save(data)
 
     def list_namespaces(self) -> list[str]:
-        return sorted(self._load())
+        return sorted(self._read())
 
     def status(self) -> VaultStatus:
         return VaultStatus(
-            "restricted-file", self._approved, len(self._load()),
+            "restricted-file", self._approved, len(self._read()),
             str(self.path),
             "Plaintext protected only by the OS account boundary; "
             "not encryption.")

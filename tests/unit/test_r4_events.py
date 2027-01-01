@@ -274,3 +274,68 @@ def test_accepted_terminal_checkpoint_frees_a_live_stream_slot_without_losing_ac
         store.register(SCOPE)
     store.register(fresh)
     assert store.read(fresh)["core_applied"]==0
+
+
+def test_reading_a_stream_does_not_write_and_does_not_wait_for_a_writer(tmp_path):
+    import sqlite3
+    import time
+    from okto_nexus_connector.storage.r4_events import R4EventStore
+
+    store=R4EventStore(tmp_path/"events.db")
+    store.register(SCOPE)
+    store.advance(SCOPE,remote_acked=3)
+    # The change counter of SQLite grows with each commit that wrote the file.
+    written=lambda: int.from_bytes(store.path.read_bytes()[24:28],"big")
+    before=written()
+    writer=sqlite3.connect(store.path,isolation_level=None)
+    try:
+        writer.execute("BEGIN IMMEDIATE")
+        started=time.monotonic()
+        for _ in range(20):
+            assert store.read(SCOPE)["remote_acked"]==3
+            assert len(store.page("srv","exe")[0])==1
+        assert time.monotonic()-started<5
+    finally:
+        writer.close()
+    assert written()==before
+
+
+@pytest.mark.parametrize("version",[0,1])
+def test_store_of_an_older_connector_is_completed_once(tmp_path,version):
+    import sqlite3
+    from okto_nexus_connector.storage.r4_events import R4EventStore
+
+    store=R4EventStore(tmp_path/"events.db")
+    store.register(SCOPE)
+    store.advance(SCOPE,remote_acked=1)
+    with sqlite3.connect(store.path) as conn:
+        conn.execute("DROP TABLE terminal_streams")
+        conn.execute(f"PRAGMA user_version={version}")
+    assert R4EventStore(store.path).read(SCOPE)["remote_acked"]==1
+    with sqlite3.connect(store.path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0]==2
+        assert conn.execute("SELECT count(*) FROM terminal_streams").fetchone()[0]==0
+
+
+def test_store_of_a_newer_connector_is_refused_unchanged(tmp_path):
+    import sqlite3
+    from okto_nexus_connector.errors import ConnectorError
+    from okto_nexus_connector.storage.r4_events import R4EventStore
+
+    store=R4EventStore(tmp_path/"events.db")
+    store.register(SCOPE)
+    with sqlite3.connect(store.path) as conn: conn.execute("PRAGMA user_version=3")
+    before=store.path.read_bytes()
+    for action in (lambda:store.read(SCOPE),lambda:store.register(SCOPE),lambda:store.page("srv","exe")):
+        with pytest.raises(ConnectorError,match="VERSION_INCOMPATIBLE"): action()
+    assert store.path.read_bytes()==before
+
+
+def test_many_first_users_create_one_store(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from okto_nexus_connector.storage.r4_events import R4EventStore
+
+    scopes=[{**SCOPE,"session_id":f"session-{n}"} for n in range(16)]
+    with ThreadPoolExecutor(16) as pool:
+        list(pool.map(lambda scope: R4EventStore(tmp_path/"events.db").register(scope),scopes))
+    assert len(R4EventStore(tmp_path/"events.db").page("srv","exe")[0])==16

@@ -8,6 +8,7 @@ from nexus_connector_core.protocol import canonical_json
 from ..errors import ConnectorError
 
 FIELDS = ("server_id","executor_id","binding_id","agent_id","session_id","stream_epoch")
+VERSION = 2
 
 
 class R4EventStore:
@@ -18,8 +19,34 @@ class R4EventStore:
     def for_state(cls, store):
         return cls(store.path.with_suffix(".r4-events.sqlite3"))
 
+    @staticmethod
+    def _version(conn):
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version not in range(VERSION + 1):
+            raise ConnectorError("VERSION_INCOMPATIBLE","r4_events","The event store requires a newer Connector.")
+        return version
+
+    def _create(self, conn):
+        # Only a store without the current schema needs the writer lock here.
+        conn.execute("BEGIN IMMEDIATE")
+        self._version(conn)
+        conn.execute("CREATE TABLE IF NOT EXISTS streams ("
+            "server_id TEXT NOT NULL,executor_id TEXT NOT NULL,session_id TEXT NOT NULL,stream_epoch TEXT NOT NULL,"
+            "metadata TEXT NOT NULL,digest TEXT NOT NULL,remote_acked INTEGER NOT NULL DEFAULT 0,"
+            "core_applied INTEGER NOT NULL DEFAULT 0,CHECK (remote_acked>=core_applied AND core_applied>=0),"
+            "PRIMARY KEY(server_id,executor_id,session_id,stream_epoch))")
+        conn.execute("CREATE TABLE IF NOT EXISTS terminal_streams ("
+            "server_id TEXT NOT NULL,executor_id TEXT NOT NULL,session_id TEXT NOT NULL,stream_epoch TEXT NOT NULL,"
+            "metadata TEXT NOT NULL,digest TEXT NOT NULL,remote_acked INTEGER NOT NULL,"
+            "core_applied INTEGER NOT NULL,release_id TEXT NOT NULL,release_digest TEXT NOT NULL,"
+            "CHECK(remote_acked=core_applied AND core_applied>=0),"
+            "PRIMARY KEY(server_id,executor_id,session_id,stream_epoch))")
+        conn.execute(f"PRAGMA user_version={VERSION}")
+        conn.commit()
+
     @contextmanager
-    def _transaction(self):
+    def _transaction(self, *, write=True):
+        """Every open session is read some times a second, so a read must not write."""
         conn = None
         try:
             self.path.parent.mkdir(parents=True,exist_ok=True)
@@ -30,21 +57,11 @@ class R4EventStore:
             # retired. Bound the physical store without making 4096 sessions
             # a lifetime limit for an otherwise healthy Connector.
             conn.execute("PRAGMA max_page_count=131072")
-            conn.execute("BEGIN IMMEDIATE")
-            if conn.execute("PRAGMA user_version").fetchone()[0] not in (0,1,2):
-                raise ConnectorError("VERSION_INCOMPATIBLE","r4_events","The event store requires a newer Connector.")
-            conn.execute("CREATE TABLE IF NOT EXISTS streams ("
-                "server_id TEXT NOT NULL,executor_id TEXT NOT NULL,session_id TEXT NOT NULL,stream_epoch TEXT NOT NULL,"
-                "metadata TEXT NOT NULL,digest TEXT NOT NULL,remote_acked INTEGER NOT NULL DEFAULT 0,"
-                "core_applied INTEGER NOT NULL DEFAULT 0,CHECK (remote_acked>=core_applied AND core_applied>=0),"
-                "PRIMARY KEY(server_id,executor_id,session_id,stream_epoch))")
-            conn.execute("CREATE TABLE IF NOT EXISTS terminal_streams ("
-                "server_id TEXT NOT NULL,executor_id TEXT NOT NULL,session_id TEXT NOT NULL,stream_epoch TEXT NOT NULL,"
-                "metadata TEXT NOT NULL,digest TEXT NOT NULL,remote_acked INTEGER NOT NULL,"
-                "core_applied INTEGER NOT NULL,release_id TEXT NOT NULL,release_digest TEXT NOT NULL,"
-                "CHECK(remote_acked=core_applied AND core_applied>=0),"
-                "PRIMARY KEY(server_id,executor_id,session_id,stream_epoch))")
-            conn.execute("PRAGMA user_version=2")
+            if self._version(conn) != VERSION:
+                self._create(conn)
+            if not write:
+                conn.execute("PRAGMA query_only=ON")
+            conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
             yield conn
             conn.commit()
         except (OSError,sqlite3.Error,ValueError,KeyError,TypeError) as error:
@@ -88,7 +105,7 @@ class R4EventStore:
         return dict(scope=scope,remote_acked=row["remote_acked"],core_applied=row["core_applied"])
 
     def read(self, scope):
-        with self._transaction() as conn:
+        with self._transaction(write=False) as conn:
             row=conn.execute("SELECT * FROM streams WHERE server_id=? AND executor_id=? AND session_id=? AND stream_epoch=?",
                              self.key(scope)).fetchone()
             if row is None:
@@ -145,7 +162,7 @@ class R4EventStore:
         if type(after) is not int or after<0 or type(limit) is not int or not 1<=limit<=128 or (
                 high is not None and (type(high) is not int or high<0)):
             raise ValueError("Invalid event stream page.")
-        with self._transaction() as conn:
+        with self._transaction(write=False) as conn:
             if high is None:
                 high=conn.execute("SELECT coalesce(max(rowid),0) FROM streams WHERE server_id=? AND executor_id=?",
                                   (server_id,executor_id)).fetchone()[0]
