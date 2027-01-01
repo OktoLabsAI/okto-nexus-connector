@@ -116,6 +116,7 @@ class _Session:
     containment_error: Exception | None = None
     contained: bool = False
     release_accepted: bool = False
+    over: bool = False
     denial: dict | None = None
     local_lease_failure: str | None = None
     opened: bool = False
@@ -193,6 +194,15 @@ class R4ExecutionOwner:
     @property
     def pending_count(self):
         return len(self._producers)
+
+    def _occupied(self):
+        return {key for key, session in self._sessions.items() if not (session.over or session.contained)}
+
+    def _forget_ended_sessions(self):
+        # Recent ones stay, so that a late request still finds its session.
+        ended = [key for key, session in self._sessions.items() if session.over or session.release_accepted]
+        for key in ended[:max(0, len(self._sessions) - self.max_sessions + 1)]:
+            del self._sessions[key]
 
     def begin_drain(self):
         self._draining = True
@@ -407,6 +417,14 @@ class R4ExecutionOwner:
             if receipt is None:
                 return
             self._record_execution_outcome(receipt)
+            frame = item.frame
+            key = ExecutionRuntimeKey(frame['server_id'],frame['executor_id'],frame['binding_id'],frame['session_id'])
+            session = self._sessions.get(key)
+            if session is not None and (frame['action'], receipt['stage']) in (
+                    ('runtime.open', 'FAILED'), ('runtime.close', 'SUCCEEDED')):
+                # The Server gives the place away as soon as it stored this
+                # receipt. New work can arrive before the reply.
+                session.over = True
             # Once Core has produced a fact, loss of lane/link does not undo
             # it. Publish that same fact; never fabricate a second operation.
             if isinstance(outcome, _StartupRefusalOutcome):
@@ -418,16 +436,16 @@ class R4ExecutionOwner:
             await asyncio.to_thread(self.publications.acknowledge, receipt)
             if self._receipt_monitor is None and not self._stopping:
                 self._receipt_monitor = asyncio.create_task(self._observe_receipts(), name="r4-receipt-observer")
-            frame = item.frame
-            key = ExecutionRuntimeKey(frame['server_id'],frame['executor_id'],frame['binding_id'],frame['session_id'])
-            session = self._sessions.get(key)
             if frame['action'] == 'runtime.open' and receipt['stage'] == 'FAILED':
                 self._sessions.pop(key, None)
                 if session is not None:
                     session.stopped.set()
                 session = None
             if session is not None and not self._stopping:
-                await self.events.ensure({**frame,'stream_epoch':session.stream_epoch})
+                stream = {**frame,'stream_epoch':session.stream_epoch}
+                if session.over:
+                    self.events.finish(stream)
+                await self.events.ensure(stream)
                 if (frame['action'] == 'runtime.open' and self.require_authority is not None
                         and session.renewal is None and receipt['stage'] in ('SUBMITTED', 'SUCCEEDED')):
                     session.renewal = asyncio.create_task(self._renew_session(session, dict(frame)),
@@ -652,6 +670,8 @@ class R4ExecutionOwner:
                     session.release_accepted = await self.session_releases.run(
                         scope={k: source[k] for k in _SCOPE}, connection_id=source['connection_id'],
                         connection_generation=source['connection_generation'], stop_event=self._receipt_stop)
+                    if session.release_accepted:
+                        self.events.finish({**session.scope, 'stream_epoch': session.stream_epoch})
                 session.containment_error = None
                 return
             except Exception as error:
@@ -730,7 +750,8 @@ class R4ExecutionOwner:
             # overbook the host or open the same identity twice.
             if key in self._opening_sessions or (key in self._sessions and not resuming):
                 raise CoreError('OPERATION_CONFLICT', 'r4_execution')
-            if not resuming and len(set(self._sessions) | self._opening_sessions) >= self.max_sessions:
+            self._forget_ended_sessions()
+            if not resuming and len(self._occupied() | self._opening_sessions) >= self.max_sessions:
                 raise ConnectorError('CAPACITY_EXCEEDED', 'r4_execution',
                                      'The execution session capacity is exhausted.')
             self._opening_sessions.add(key)
@@ -778,7 +799,7 @@ class R4ExecutionOwner:
             # whose effect may already exist in the host or durable journal.
             if session is not None:
                 raise CoreError('OPERATION_CONFLICT', 'r4_execution')
-            if len(self._sessions) >= self.max_sessions:
+            if len(self._occupied()) >= self.max_sessions:
                 raise ConnectorError('CAPACITY_EXCEEDED', 'r4_execution',
                                      'The execution session capacity is exhausted.')
             saved_codex = saved_claude = saved_pi = None
