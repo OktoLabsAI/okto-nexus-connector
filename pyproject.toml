@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "okto-nexus-connector"
-version = "0.0.20"
+version = "0.0.21"
 description = "Let Okto Nexus run AI agents on your other computers, with the harnesses that you have there: Claude Code, Codex, Antigravity and Pi."
 keywords = ["ai-agents", "coding-agents", "claude-code", "codex", "antigravity", "pi", "okto-nexus"]
 readme = "README.md"
