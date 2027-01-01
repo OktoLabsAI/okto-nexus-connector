@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -82,3 +84,35 @@ def test_no_secret_leak_in_status_or_listing(tmp_path: Path):
     listing = json.dumps(vault.list_namespaces())
     assert "nxs_super_secret_value" not in json.dumps(status)
     assert "nxs_super_secret_value" not in listing
+
+
+def test_readers_and_a_writer_do_not_refuse_each_other(tmp_path: Path):
+    """Windows denies a replacement of an open file, and an open during it."""
+    directory = make_vault(tmp_path).directory
+    handle = RestrictedFileVault(directory, approved=True).store("srv_a/ag_1", "key-0")
+    done = threading.Event()
+
+    def read() -> int:
+        vault, count = RestrictedFileVault(directory, approved=True), 0
+        while not done.is_set():
+            assert vault.resolve(handle).startswith("key-")
+            assert vault.list_namespaces() == ["srv_a/ag_1"]
+            count += 1
+        return count
+
+    with ThreadPoolExecutor(4) as pool:
+        readers = [pool.submit(read) for _ in range(4)]
+        try:
+            writer = RestrictedFileVault(directory, approved=True)
+            for number in range(100):
+                writer.replace("srv_a/ag_1", f"key-{number}")
+        finally:
+            done.set()
+        assert all(reader.result(timeout=30) for reader in readers)
+    assert writer.resolve(handle) == "key-99"
+
+
+def test_a_vault_without_its_folder_is_empty(tmp_path: Path):
+    vault = RestrictedFileVault(tmp_path / "missing", approved=True)
+    assert vault.list_namespaces() == []
+    assert vault.status().namespaces == 0
