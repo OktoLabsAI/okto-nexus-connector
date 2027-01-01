@@ -445,7 +445,7 @@ class R4ExecutionOwner:
                 stream = {**frame,'stream_epoch':session.stream_epoch}
                 if session.over:
                     self.events.finish(stream)
-                await self.events.ensure(stream)
+                await self.events.ensure(stream, over=session.over)
                 if (frame['action'] == 'runtime.open' and self.require_authority is not None
                         and session.renewal is None and receipt['stage'] in ('SUBMITTED', 'SUCCEEDED')):
                     session.renewal = asyncio.create_task(self._renew_session(session, dict(frame)),

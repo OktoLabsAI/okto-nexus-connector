@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import secrets
+import time
 
 import pytest
 from nexus_connector_core import (
@@ -429,6 +430,33 @@ async def test_closed_sessions_do_not_keep_their_place(execution, monkeypatch):
     async with asyncio.timeout(15):
         while owner.events.tasks:
             await asyncio.sleep(.01)
+
+
+async def test_follower_that_ends_during_the_close_does_not_come_back_for_ever(execution, monkeypatch):
+    from okto_nexus_connector.services import r4_events
+    monkeypatch.setattr(r4_events, 'QUIET_POLLS', 2)
+    owner, connection, factory, receipts, opening = execution
+    events, register, closing = owner.events, owner.events.store.register, []
+    def slow_register(scope):
+        deadline = time.monotonic() + 15
+        while closing and events.tasks and time.monotonic() < deadline:
+            time.sleep(.005)
+        register(scope)
+    monkeypatch.setattr(events.store, 'register', slow_register)
+    await connection.emit(opening)
+    assert (await observed(receipts, owner))['stage'] == 'SUBMITTED'
+    async with asyncio.timeout(15):
+        while not events.tasks:
+            await asyncio.sleep(.01)
+    closing.append(True)
+    await connection.emit(operation(opening, 'runtime.close',
+        {'reason': 'Finished.', 'drain_seconds': 0, 'interrupt_seconds': 1}, operation_id='close'))
+    assert (await observed(receipts, owner))['stage'] == 'SUCCEEDED'
+    async with asyncio.timeout(15):
+        while owner.pending_count or events.tasks:
+            await asyncio.sleep(.01)
+    await asyncio.sleep(.2)
+    assert not events.tasks and owner.failure is None and connection.online
 
 
 async def test_quota_refusals_are_durable_without_consuming_close_capacity(execution):

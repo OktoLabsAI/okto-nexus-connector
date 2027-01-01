@@ -62,17 +62,18 @@ class R4EventPublisher:
     def _full(self):
         return len(self.tasks.keys()-self._finished)>=self.max_streams
 
-    async def ensure(self, scope):
+    async def ensure(self, scope, *, over=False):
         if self._stopped.is_set(): return
         scope={k:scope[k] for k in FIELDS}
         key=self.store.key(scope)
-        if key not in self.tasks and self._full():
+        if key not in self.tasks and not over and self._full():
             raise CoreError("CAPACITY_EXCEEDED","r4_event")
         await asyncio.to_thread(self.store.register,scope)
         if self._stopped.is_set(): return
+        if over: self._finished.add(key)  # Its follower can have ended during the wait.
         task=self.tasks.get(key)
         if task is None or task.done():
-            if key not in self.tasks and self._full():
+            if key not in self.tasks and not over and self._full():
                 raise CoreError('CAPACITY_EXCEEDED','r4_event')
             self.tasks[key]=asyncio.create_task(self._follow(scope),name="r4-event-publisher")
 
@@ -141,7 +142,7 @@ class R4EventPublisher:
             try:
                 more=await self.step(scope)
                 self.errors.pop(key,None)
-                quiet=0 if more else quiet+1
+                quiet=quiet+1 if key in self._finished and not more else 0
                 if more: continue
                 if key in self._finished and quiet>=QUIET_POLLS:
                     self._finished.discard(key)
