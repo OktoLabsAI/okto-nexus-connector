@@ -37,10 +37,11 @@ async def test_reconnect_does_not_start_second_daemon_during_drain(tmp_path, mon
         await reconnect.run_reconnect(SimpleNamespace(), Output(json_mode=True, stream=io.StringIO()), tmp_path)
 
 
-@pytest.mark.parametrize('servers,terminals,restarts', [(False, 1, False), (True, 1, False), (True, 0, True)])
-async def test_reconnect_keeps_the_terminals_that_nexus_opened(tmp_path, monkeypatch, servers, terminals, restarts):
+@pytest.mark.parametrize('servers,terminals,answers,restarts', [
+    (False, 1, False, False), (True, 1, False, False), (True, 0, True, False), (True, 0, False, True)])
+async def test_reconnect_keeps_what_nexus_runs_here(tmp_path, monkeypatch, servers, terminals, answers, restarts):
     restarted = []
-    monkeypatch.setattr(reconnect, '_links', lambda root: [{'terminals': terminals}])
+    monkeypatch.setattr(reconnect, '_links', lambda root: [{'terminals': terminals, 'answers': answers}])
     monkeypatch.setattr(reconnect, 'StateStore', lambda path: SimpleNamespace(
         read_snapshot=lambda: SimpleNamespace(servers={'one': 1} if servers else {})))
     monkeypatch.setattr(reconnect.manager, 'stop', lambda *a, **k: dict(was_running=True, stopped=True))
