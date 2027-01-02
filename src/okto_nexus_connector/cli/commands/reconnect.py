@@ -17,18 +17,22 @@ def _links(root):
 
 
 async def _reconnect_links(output, root):
-    """Whether that was all. ``daemon restart`` would close the terminals that Nexus opened here."""
+    """Whether that was all. ``daemon restart`` would close the terminals that Nexus opened here, and would wait for
+    the answers in work. Until they end, which can take hours, this computer would start nothing new."""
     links = await asyncio.to_thread(_links, root)
     if not links:
         return False
     output.line(f'Connecting again to {len(links)} Nexus. Open terminals continue; use status to check.')
     if not (await asyncio.to_thread(StateStore(paths.state_file(root)).read_snapshot)).servers:
         return True
-    terminals = sum(link['terminals'] for link in links)
+    terminals, answers = sum(link['terminals'] for link in links), any(link['answers'] for link in links)
     if terminals:
         output.line(f'The connections with an agent key were not restarted, because Nexus has {terminals} open terminals '
                     'here. To restart them and close the terminals, run: okto-nexus-connector daemon restart')
-    return terminals > 0
+    elif answers:
+        output.line('The connections with an agent key were not restarted, because an agent works on an answer here. '
+                    'Try again after it, or stop the answer in Nexus first.')
+    return terminals > 0 or answers
 
 
 async def run_reconnect(args, output, root):

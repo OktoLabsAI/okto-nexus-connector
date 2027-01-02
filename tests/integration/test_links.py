@@ -22,8 +22,16 @@ from tests.fakes.nexus_port import FakeNexus, make_certificate
 
 SESSION = "0b1f8c1e-6f0e-4b53-9d2a-0f3f0c1a7a11"
 HARNESS = """#!{python}
-import os, sys
+import json, os, pathlib, sys, time, urllib.request
 if sys.argv[1:] == ["--version"]: print("2.1.358 (Claude Code)"); sys.exit(0)
+if sys.argv[1] == "--print":  # It works until the file is there, and then it uses a tool.
+    wait = pathlib.Path(sys.stdin.read())
+    wait.with_suffix(".runs").open("a").write("one ")
+    while not wait.exists(): time.sleep(0.02)
+    ask = urllib.request.Request(os.environ["OKTO_CONSOLE_URL"], json.dumps(dict(jsonrpc="2.0", id=7, method="tools/call")).encode(),
+                                 dict([("X-Api-Key", os.environ["OKTO_CONSOLE_KEY"])]))
+    said = urllib.request.build_opener(urllib.request.ProxyHandler(dict())).open(ask).read().decode()
+    print(json.dumps(dict(type="result", is_error=False, result=said))); sys.exit(0)
 print("READY " + os.environ["OKTO_CONSOLE_URL"] + " " + os.environ["OKTO_CONSOLE_KEY"], flush=True)
 for line in sys.stdin: print("SAID " + line.strip(), flush=True)
 """
@@ -175,6 +183,56 @@ async def test_nothing_new_starts_while_the_connector_stops(links, nexus, tmp_pa
     links.begin_drain()
     with pytest.raises(ConsoleError, match="is stopping"):
         await terminal(nexus, tmp_path)
+
+
+def working(nexus, tmp_path):
+    """An answer without a terminal. It ends after somebody makes the file."""
+    done = tmp_path / "done"
+    launch = Launch(agent_id="builder", harness="claude_code", folder=str(tmp_path), turn=True, tools=True)
+    return done, asyncio.create_task(nexus.host.turn("m1-1", launch, str(done)))
+
+
+async def test_an_answer_outlives_every_wait_and_a_new_nexus_process(links, nexus, tmp_path, monkeypatch):
+    monkeypatch.setattr(link_module, "PING_SECONDS", 0.05)
+    monkeypatch.setattr(link_module, "SILENT_SECONDS", 0.4)
+    monkeypatch.setattr(link_module, "PATIENCE_SECONDS", 0.1)
+    monkeypatch.setattr(gateway, "_HEAD_SECONDS", 0.1)
+    await until(lambda: state(links)["state"] == "connected")
+    done, answer = working(nexus, tmp_path)
+    await until(done.with_suffix(".runs").exists)
+    for _ in range(3):
+        await asyncio.sleep(0.5)  # Longer than each of them.
+        tries = len(nexus.hellos)
+        links.reconnect()  # It loses the connection, and does not wait before the next one.
+        await until(lambda: len(nexus.hellos) > tries and state(links)["state"] == "connected")
+    await nexus.stop()
+    answer.cancel()
+    await until(lambda: state(links)["state"] == "waiting")
+    again = FakeNexus((nexus.pem, nexus.fingerprint), nexus.port)
+    again.tokens = nexus.tokens
+    await again.start()
+    try:
+        links.reconnect()
+        await until(lambda: state(links)["state"] == "connected")
+        assert state(links)["answers"]
+        answer = asyncio.create_task(again.host.turn("m1-1", None, ""))  # The new process knows only its identity.
+        done.touch()
+        assert '"ok": true' in (await asyncio.wait_for(answer, 8))["answer"]  # The key of its tools still counts.
+        assert again.calls[0]["agent_id"] == "builder" and done.with_suffix(".runs").read_text() == "one "
+        assert not state(links)["answers"]
+    finally:
+        await again.stop()
+
+
+async def test_the_end_of_the_connector_waits_for_an_answer_that_nexus_can_stop(links, nexus, tmp_path):
+    await until(lambda: state(links)["state"] == "connected")
+    done, answer = working(nexus, tmp_path)
+    await until(done.with_suffix(".runs").exists)
+    links.begin_drain()
+    await asyncio.sleep(0.3)
+    assert links.busy() and not answer.done()
+    await nexus.host.turn_stop("m1-1")
+    assert "was stopped" in (await asyncio.wait_for(answer, 8))["error"][1] and not links.busy()
 
 
 class Relay:

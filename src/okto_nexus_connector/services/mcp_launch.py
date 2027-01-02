@@ -19,7 +19,8 @@ MCP_SESSION_ACTIONS = (
     "agent_list", "agent_get", "capability_list", "coordination_health",
     "handoff_create", "handoff_list_available", "handoff_get", "handoff_claim", "handoff_complete",
     "event_cursor", "event_get", "event_wait", "runtime_input_list", "runtime_input_respond",
-    "message_create",
+    # Nexus 0.7.2 added the questions. An earlier one accepts the names and does not show the tools.
+    "message_create", "question_create", "question_cancel",
 )
 
 
