@@ -30,6 +30,7 @@ Nexus shows this command under **Agents → Connect a computer**, and it accepts
 - `status` shows each Nexus, the name of this computer there, the state, the open terminals and the cause of a problem. `logs --errors` has the history.
 - The connection tries again after 0.5 seconds, then after 2, 4, 8, 16 and 30 seconds, and continues every 30 seconds. `reconnect` tries now and keeps the terminals open.
 - The terminals and the answers belong to the daemon and not to the connection. They continue while Nexus is away. An answer stays here until Nexus has it. `daemon stop`, `daemon restart` and a restart of the computer close the terminals; the conversations stay in the harnesses.
+- An answer without a terminal has no time limit here. It ends by itself, or when somebody stops it in Nexus, or after the time that somebody chose in the **Settings** of Nexus. `daemon stop` waits for it, and this computer starts nothing new in the meantime. To end it now, stop it in Nexus, or use the [explicit force decision](service-lifecycle.md#drain-and-an-explicit-force-decision).
 - The harnesses get the environment of the shell in which you ran `connect`, for example its `PATH`. Run it again from a new shell after you changed that. `SHELL` comes from the process that started the daemon, if it has one.
 - The tools of Nexus reach the harness through a port of the loopback address, with one key for each process.
 - After somebody removes this computer in Nexus, the connection ends, its terminals close and `status` says so. `clean` deletes the local identity too.
@@ -205,7 +206,8 @@ The interactive default is No. See [cleanup scope and recovery cautions](runbook
 
 The connections of `connect ADDRESS` try again at once, and their terminals stay open. For the connections
 with an agent key, `okto-nexus-connector reconnect` drains and restarts the daemon for the selected
-state directory. It does not do that while Nexus has a terminal open here, and says so. Configurations and credentials are preserved. It waits for admitted
+state directory. It does not do that while Nexus has a terminal open here or an agent works on an answer here,
+and says so. Configurations and credentials are preserved. It waits for admitted
 work and does not request force or interrupt active work when the wait expires.
 If drain remains pending after 30 seconds, no second daemon is started. Inspect
 `daemon status` and use the [explicit force decision](service-lifecycle.md#drain-and-an-explicit-force-decision)

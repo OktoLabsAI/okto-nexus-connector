@@ -34,14 +34,15 @@ Without `--name`, Nexus chooses a name. `pipx install okto-nexus-connector` work
 
 There is nothing to do. The Connector runs in the background, and at login if you accept that. After a
 network failure it connects again by itself and never stops trying. The terminals and the answers
-continue while the connection is away, also when Nexus restarts.
+continue while the connection is away, also when Nexus restarts. An answer can take as long as it needs, if
+nobody chose a limit in the **Settings** of Nexus.
 
 | Command | Use it to |
 |---|---|
 | `okto-nexus-connector status` | See the connection, the open terminals and the cause of a problem |
 | `okto-nexus-connector reconnect` | Try now. Terminals stay open |
 | `okto-nexus-connector logs --errors` | Read what went wrong |
-| `okto-nexus-connector daemon stop` | Stop it. This closes the terminals here |
+| `okto-nexus-connector daemon stop` | Stop it. This closes the terminals here, and waits for an answer in work |
 | `okto-nexus-connector clean` | Delete the identity and the settings of this computer |
 
 ## Update

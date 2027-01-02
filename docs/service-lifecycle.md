@@ -36,6 +36,8 @@ without issuing a second cancellation during HTTP connection closure.
 authorized decisions, lease reconciliation, results and acknowledgements alive.
 The first request fixes the deadline. Timeout reports pending work or unknown
 ownership; it never authorizes automatic force or a replacement process.
+An answer that an agent writes here for a Nexus is such work, and it has no time
+limit: the daemon ends by itself after it. To end it sooner, stop it in Nexus.
 
 After that deadline, inspect the same instance and explicitly select its current
 generation if containment is required:
