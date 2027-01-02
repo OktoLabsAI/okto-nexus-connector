@@ -81,3 +81,50 @@ def test_concurrent_cli_start_reuse_restart_and_drain_keep_one_owner(tmp_path):
         if not stopped:
             subprocess.run([*base, 'stop', '--json'], cwd=tmp_path, env=env,
                 capture_output=True, text=True, timeout=70)
+
+
+def _environment_of(pid):
+    """Ask the system. Return only the names of this test, so that a failure shows nothing else."""
+    try:
+        with open(f'/proc/{pid}/environ', encoding='utf-8') as stream:
+            items = stream.read().split('\0')
+    except FileNotFoundError:  # macOS
+        items = subprocess.run(['ps', '-E', '-ww', '-o', 'command=', '-p', str(pid)],
+            capture_output=True, text=True, timeout=10, check=False).stdout.split()
+    found = dict(item.split('=', 1) for item in items if '=' in item)
+    return {key: found.get(key) for key in ('USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'SSH_AUTH_SOCK', 'ANTHROPIC_API_KEY', 'BASH_ENV')}
+
+
+@pytest.mark.skipif(os.name == 'nt', reason='Windows has no account name or login session in these variables')
+def test_a_started_daemon_has_the_user_and_the_session_of_its_start(tmp_path):
+    import pwd
+    user = pwd.getpwuid(os.geteuid()).pw_name
+    root = tmp_path / 'state'
+    caller = {**{key: os.environ[key] for key in ('PATH', 'HOME', 'LANG') if key in os.environ}, 'USER': 'somebody-else',
+        'SHELL': '/bin/sh', 'OKTO_NEXUS_CONNECTOR_VAULT': 'file', 'ANTHROPIC_API_KEY': 'test-only', 'BASH_ENV': '/hook'}
+
+    def daemon(action, session):
+        folder = tmp_path / session
+        folder.mkdir(exist_ok=True)
+        result = subprocess.run([sys.executable, '-I', '-m', 'okto_nexus_connector.cli.main', '--state-dir', str(root),
+            'daemon', action, '--json'], cwd=tmp_path, capture_output=True, text=True, timeout=70,
+            env={**caller, 'TMPDIR': str(folder), 'SSH_AUTH_SOCK': str(folder / 'agent')})
+        assert result.returncode == 0, (result.stdout, result.stderr)
+        return json.loads(result.stdout)
+
+    def expected(session):
+        return {'USER': user, 'LOGNAME': user, 'SHELL': '/bin/sh', 'TMPDIR': str(tmp_path / session),
+            'SSH_AUTH_SOCK': str(tmp_path / session / 'agent'), 'ANTHROPIC_API_KEY': None, 'BASH_ENV': None}
+
+    try:
+        started = daemon('start', 'first')
+        assert _environment_of(started['pid']) == expected('first')
+        saved = (root / 'service-context.json').read_bytes()
+        assert not {*expected('first')} & json.loads(saved)['environment'].keys()
+        restarted = daemon('restart', 'second')
+        assert restarted['pid'] != started['pid']
+        assert _environment_of(restarted['pid']) == expected('second')
+        assert (root / 'service-context.json').read_bytes() == saved
+    finally:
+        if root.exists():
+            daemon('stop', 'second')

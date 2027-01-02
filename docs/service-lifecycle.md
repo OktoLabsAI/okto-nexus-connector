@@ -66,10 +66,14 @@ canonical drain before selecting a new generation.
 
 The first launch saves resolved Python/environment/state/working-directory
 references. Later starts reuse them. Provider secrets and shell startup hooks
-are not copied. Existing proxy policy resolves its named environment references
-at launch; values are not saved in the service context. Existing vault backend
-selection and fallback consent remain authoritative. Changing a proxy reference
-requires that variable to be available to the launching OS context.
+are not copied. On macOS and Linux, each start also gives the daemon `USER` and
+`LOGNAME` of the effective user, and `SHELL`, `TMPDIR` and `SSH_AUTH_SOCK` of the
+process that starts it. The service context never has them. Existing proxy
+policy resolves its named environment references at launch; values are not saved
+in the service context, and a proxy reference cannot have one of those five
+names there. Existing vault backend selection and fallback consent remain
+authoritative. Changing a proxy reference requires that variable to be available
+to the launching OS context.
 
 `daemon run` remains the foreground entrypoint for an external supervisor. It
 refuses a competing instance or a selected installed Windows task. An interrupted

@@ -46,14 +46,20 @@ continue while the connection is away, also when Nexus restarts.
 
 ## Update
 
-Update Nexus and the Connector together:
+Update Nexus and the Connector together. Stop the Connector first, because a new version cannot stop the
+process of an old one:
 
 ```sh
+okto-nexus-connector daemon stop
 uv tool upgrade okto-nexus-connector
-okto-nexus-connector daemon restart
+okto-nexus-connector daemon start
 ```
 
-The restart closes the terminals on this computer. The conversations stay in the harnesses.
+On a Mac where the Connector starts at login, macOS starts it again after `daemon stop`. There, run
+`okto-nexus-connector service uninstall` before these commands, and `okto-nexus-connector service install`
+in place of `daemon start`.
+
+The stop closes the terminals on this computer. The conversations stay in the harnesses.
 
 ## Security
 

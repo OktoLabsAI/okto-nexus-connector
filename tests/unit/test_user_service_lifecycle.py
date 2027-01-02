@@ -5,9 +5,11 @@ import asyncio
 from dataclasses import replace
 import json
 import os
+import sys
 import threading
 import time
-from unittest.mock import Mock
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import pytest
 from nexus_connector_core.user_service_definition import windows_with_enabled
@@ -18,7 +20,7 @@ from okto_nexus_connector.daemon.lock import InstanceLock
 from okto_nexus_connector.daemon.lock import _atomic_write
 from okto_nexus_connector.daemon.service_process import run
 from okto_nexus_connector.errors import ConnectorError
-from okto_nexus_connector.platform import service_install
+from okto_nexus_connector.platform import service_context, service_install
 from okto_nexus_connector.platform.service_context import (
     CONTEXT, INSTALLATION, LAUNCH, execution_context, launch_exclusion,
     launch_environment, read_document, validate_context, write_document)
@@ -345,6 +347,98 @@ def test_proxy_reference_cannot_replace_interpreter_environment(tmp_path):
         {'network.proxy': {'mode': 'manual', 'url_env': 'PYTHONPATH'}}))
     with pytest.raises(ConnectorError, match='PROXY_CONFIGURATION_INVALID'):
         launch_environment(tmp_path, execution_context(tmp_path), inherited={'PYTHONPATH': 'http://proxy.example'})
+
+
+posix_only = pytest.mark.skipif(os.name == 'nt', reason='Windows has no account name or login session in these variables')
+SESSION = {'SHELL': '/bin/present-shell', 'TMPDIR': '/present/tmp', 'SSH_AUTH_SOCK': '/present/agent'}
+#: A terminal with a wrong user name, the present session and values that nobody may pass on.
+CALLER = {**SESSION, 'USER': 'somebody-else', 'LOGNAME': 'somebody-else', 'PATH': '/usr/bin', 'HOME': '/present/home',
+    'HTTPS_PROXY': 'http://proxy.example:8080', 'ANTHROPIC_API_KEY': 'secret-sentinel', 'PYTHONPATH': 'injected',
+    'CLAUDE_CONFIG_DIR': '/foreign', 'CLAUDECODE': '1', 'BASH_ENV': '/hook', 'ENV': '/hook'}
+PROXY = {'HTTPS_PROXY': CALLER['HTTPS_PROXY']}
+
+
+def account():
+    import pwd
+    name = pwd.getpwuid(os.geteuid()).pw_name
+    return {'USER': name, 'LOGNAME': name}
+
+
+def saved_by_0_0_21(root):
+    """The document that Connector 0.0.21 wrote, and that it must still accept after a return to it."""
+    context = {**execution_context(root, env={}), 'environment': {'HOME': '/saved/home', 'PATH': '/usr/bin',
+        'PYTHONUNBUFFERED': '1', 'OKTO_NEXUS_CONNECTOR_STATE': str(root), 'OKTO_NEXUS_CONNECTOR_VAULT': 'file'}}
+    write_document(root / CONTEXT, context)
+    return context
+
+
+@posix_only
+@pytest.mark.parametrize('saved', [True, False])
+def test_each_start_gives_the_user_and_the_session_and_saves_neither(tmp_path, monkeypatch, saved):
+    root = tmp_path.resolve()
+    old = saved_by_0_0_21(root) if saved else None
+    before = (root / CONTEXT).read_bytes() if saved else None
+    spawn = Mock(return_value=Mock(pid=999999))
+    monkeypatch.setattr(manager.subprocess, 'Popen', spawn)
+    with patch.dict(os.environ, CALLER, clear=True):
+        with pytest.raises(ConnectorError, match='STARTUP_PENDING'):
+            manager.start(root, timeout=.02)
+    context = read_document(root / CONTEXT)
+    assert spawn.call_args.kwargs['env'] == {**context['environment'], **SESSION, **account(), **PROXY}
+    assert not {*SESSION, *account(), *PROXY} & context['environment'].keys()
+    if saved:
+        assert context == old and (root / CONTEXT).read_bytes() == before
+    with pytest.raises(ValueError, match='Unsupported lifecycle environment'):
+        validate_context(root, {**context, 'environment': {**context['environment'], **account()}})
+
+
+@posix_only
+def test_the_runtime_keeps_the_environment_of_its_start(tmp_path, monkeypatch):
+    root, seen = tmp_path.resolve(), []
+    context = saved_by_0_0_21(root)
+    (root / 'run').mkdir()
+    write_document(root / 'run' / LAUNCH, {'token': 'one', 'state': 'pending'})
+
+    async def foreground(path, *, acquired_lock, supervisor):
+        seen.append(dict(os.environ))
+        return 0
+    monkeypatch.setattr(manager, 'run_foreground', foreground)
+    with patch.dict(os.environ, CALLER, clear=True):
+        assert asyncio.run(run(root, 'one')) == 0
+        assert dict(os.environ) == CALLER
+    assert seen == [{**context['environment'], **SESSION, **account(), **PROXY}]
+
+
+@posix_only
+def test_a_session_value_or_an_account_that_is_missing_does_not_stop_a_start(tmp_path, monkeypatch):
+    context = {'environment': {'PATH': '/usr/bin'}}
+    assert launch_environment(tmp_path, context, inherited={'TMPDIR': ''}) == {'PATH': '/usr/bin', **account()}
+    monkeypatch.setattr('pwd.getpwuid', Mock(side_effect=KeyError('no account')))
+    assert launch_environment(tmp_path, context, inherited={'USER': 'somebody-else'}) == {'PATH': '/usr/bin'}
+
+
+def use_proxy_reference(root, name):
+    from okto_nexus_connector.storage.state_store import StateStore
+    StateStore(root / 'state.json').update(lambda state: state.preferences.update(
+        {'network.proxy': {'mode': 'manual', 'url_env': name}}))
+
+
+@posix_only
+@pytest.mark.parametrize('name', ['USER', 'LOGNAME', 'SHELL', 'TMPDIR', 'SSH_AUTH_SOCK'])
+def test_proxy_reference_cannot_replace_the_user_or_the_session(tmp_path, name):
+    use_proxy_reference(tmp_path, name)
+    with pytest.raises(ConnectorError, match='PROXY_CONFIGURATION_INVALID'):
+        launch_environment(tmp_path, execution_context(tmp_path), inherited={name: 'http://proxy.example'})
+
+
+def test_windows_starts_with_the_saved_environment_and_the_proxy_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(service_context, 'os', SimpleNamespace(name='nt'))
+    monkeypatch.setitem(sys.modules, 'pwd', None)  # Windows does not have it.
+    context = {'environment': {'PATH': 'C:\\'}}
+    assert launch_environment(tmp_path, context, inherited=CALLER) == {'PATH': 'C:\\', **PROXY}
+    use_proxy_reference(tmp_path, 'USER')  # No value of Connector has this name there.
+    assert launch_environment(tmp_path, context, inherited={'USER': 'http://proxy.example'}) == {
+        'PATH': 'C:\\', 'USER': 'http://proxy.example'}
 
 
 def test_status_of_service_and_dry_run_do_not_create_root(tmp_path, capsys):
