@@ -69,7 +69,7 @@ okto-nexus-connector daemon start
 okto-nexus-connector status
 ```
 
-Stop the daemon before replacing installed packages; start it after installation. A CLI package upgrade does not update an already running process. Automatic reconnect requires the daemon to remain alive. Use `service install` for user autostart or `daemon run` under a persistent supervisor. Windows supervisors can prohibit independent Job Object breakaway; use an appropriate terminal/supervisor rather than weakening containment.
+Stop the daemon before replacing installed packages; start it after installation. On a Mac where it starts at login, run `service uninstall` before the stop, and `service install` in place of the start. A CLI package upgrade does not update an already running process. Automatic reconnect requires the daemon to remain alive. Use `service install` for user autostart or `daemon run` under a persistent supervisor. Windows supervisors can prohibit independent Job Object breakaway; use an appropriate terminal/supervisor rather than weakening containment.
 
 ## Provider, platform and credential errors
 

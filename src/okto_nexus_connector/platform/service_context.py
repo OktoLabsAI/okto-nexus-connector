@@ -19,6 +19,8 @@ LAUNCH = 'service-launch.json'
 ENVIRONMENT_REFERENCES = ('SystemRoot', 'WINDIR', 'USERPROFILE', 'HOMEDRIVE',
     'HOMEPATH', 'APPDATA', 'LOCALAPPDATA', 'PROGRAMDATA', 'TEMP', 'TMP', 'HOME',
     'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_RUNTIME_DIR', 'LANG', 'LC_ALL')
+# They belong to the login session of the one who starts the service. A saved value becomes old.
+SESSION_REFERENCES = ('SHELL', 'TMPDIR', 'SSH_AUTH_SOCK')
 
 
 def read_document(path: Path) -> dict:
@@ -93,15 +95,32 @@ def saved_context(root: Path) -> dict:
         return execution_context(root)
 
 
+def session_environment(inherited) -> dict:
+    """On POSIX, the user and the login session of this start. Windows needs none of them.
+
+    Claude Code on macOS finds its login in the Keychain by USER. These values are not saved: each
+    start needs the present ones, and an older Connector refuses a context with a name it does not know.
+    """
+    if os.name == 'nt':
+        return {}
+    import pwd
+    session = {key: inherited[key] for key in SESSION_REFERENCES if inherited.get(key)}
+    try:
+        user = pwd.getpwuid(os.geteuid()).pw_name
+    except KeyError:  # A container can run with a user id that has no account.
+        return session
+    return {**session, 'USER': user, 'LOGNAME': user}
+
+
 def launch_environment(root: Path, context: dict, *, inherited=None) -> dict:
     """Resolve existing proxy references at launch, never serialize their values.
 
-    Network policy remains in the existing state store. Only its transport
-    variables cross this boundary; provider keys and shell startup hooks do not.
+    Network policy remains in the existing state store. Only its transport variables and the
+    session values above cross this boundary; provider keys and shell startup hooks do not.
     """
     from ..transport.proxy import load_policy, validate_env_name, validate_url
     inherited = os.environ if inherited is None else inherited
-    environment = dict(context['environment'])
+    environment = {**context['environment'], **session_environment(inherited)}
     policy = load_policy(root)
     mode = policy.get('mode', 'environment')
     references = set()
@@ -111,7 +130,8 @@ def launch_environment(root: Path, context: dict, *, inherited=None) -> dict:
     elif mode == 'manual' and policy.get('url_env'):
         name = policy['url_env']
         validate_env_name(name)
-        if (name.upper() in {key.upper() for key in ENVIRONMENT_REFERENCES} | {'PATH', 'COMSPEC', 'SHELL'}
+        session = set() if os.name == 'nt' else {'USER', 'LOGNAME', *SESSION_REFERENCES}
+        if (name.upper() in {key.upper() for key in ENVIRONMENT_REFERENCES} | {'PATH', 'COMSPEC', 'SHELL'} | session
                 or name.upper().startswith(('PYTHON', 'LD_', 'DYLD_', 'OKTO_NEXUS_CONNECTOR_'))):
             raise ConnectorError('PROXY_CONFIGURATION_INVALID', 'service_context',
                 'The proxy reference collides with the stable process context.',

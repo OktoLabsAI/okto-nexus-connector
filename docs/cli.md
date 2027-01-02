@@ -30,7 +30,7 @@ Nexus shows this command under **Agents → Connect a computer**, and it accepts
 - `status` shows each Nexus, the name of this computer there, the state, the open terminals and the cause of a problem. `logs --errors` has the history.
 - The connection tries again after 0.5 seconds, then after 2, 4, 8, 16 and 30 seconds, and continues every 30 seconds. `reconnect` tries now and keeps the terminals open.
 - The terminals and the answers belong to the daemon and not to the connection. They continue while Nexus is away. An answer stays here until Nexus has it. `daemon stop`, `daemon restart` and a restart of the computer close the terminals; the conversations stay in the harnesses.
-- The harnesses get the environment of the shell in which you ran `connect`, for example its `PATH`. Run it again from a new shell after you changed that.
+- The harnesses get the environment of the shell in which you ran `connect`, for example its `PATH`. Run it again from a new shell after you changed that. `SHELL` comes from the process that started the daemon, if it has one.
 - The tools of Nexus reach the harness through a port of the loopback address, with one key for each process.
 - After somebody removes this computer in Nexus, the connection ends, its terminals close and `status` says so. `clean` deletes the local identity too.
 
